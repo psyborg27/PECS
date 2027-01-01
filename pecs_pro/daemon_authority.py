@@ -275,7 +275,7 @@ class WorkspaceAuthority:
 
     def acquire(self, producer_fingerprint: str = "") -> bool:
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
-        handle = self.lock_path.open("a+", encoding="utf-8")
+        handle = self.lock_path.open("a+b", buffering=0)
         try:
             self._lock_nonblocking(handle)
         except OSError:
@@ -322,9 +322,9 @@ class WorkspaceAuthority:
             import msvcrt
             handle.seek(0)
             if not handle.read(1):
-                handle.write("0")
-                handle.flush()
-                handle.seek(0)
+                handle.write(b"0")
+            # The initial read advances even when the lock file already exists.
+            handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl

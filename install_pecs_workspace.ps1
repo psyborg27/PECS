@@ -86,15 +86,18 @@ while ($true) {
     }
 }
 
-$python = $null
-foreach ($name in @('python3', 'python', 'py')) {
-    $python = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($python) { break }
+$pythonCommand = Join-Path $RepoRoot '.venv/Scripts/python.exe'
+if (-not (Test-Path -LiteralPath $pythonCommand -PathType Leaf)) {
+    $python = $null
+    foreach ($name in @('python', 'python3', 'py')) {
+        $python = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($python) { break }
+    }
+    if (-not $python) {
+        Throw-InstallerError 'Python is not available on PATH. Install Python 3 or ensure python/py is in PATH.'
+    }
+    $pythonCommand = $python.Source
 }
-if (-not $python) {
-    Throw-InstallerError 'Python is not available on PATH. Install Python 3 or ensure python/py is in PATH.'
-}
-$pythonCommand = $python.Source
 
 $workspaceArgs = @('bootstrap-workspace', $WorkspaceRoot, '--repo-root', $RepoRoot, '--upgrade')
 if (-not [string]::IsNullOrWhiteSpace($McpServiceRoot)) {

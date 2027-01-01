@@ -200,6 +200,239 @@ _STOP_WORDS: FrozenSet[str] = frozenset({
     "story", "epic",
 })
 
+# Function actions are useful for code locality even when they are common
+# English verbs. Normalize verb inflections and direct action nominalizations;
+# do not infer broader synonyms or outcomes.
+_ACTION_TERM_CANONICAL: Dict[str, str] = {
+    "add": "add", "adds": "add", "added": "add", "adding": "add",
+    "create": "create", "creates": "create", "created": "create", "creating": "create",
+    "complete": "complete", "completes": "complete", "completed": "complete", "completing": "complete",
+    "remove": "remove", "removes": "remove", "removed": "remove", "removing": "remove",
+    "delete": "delete", "deletes": "delete", "deleted": "delete", "deleting": "delete",
+    "update": "update", "updates": "update", "updated": "update", "updating": "update",
+    "restore": "restore", "restores": "restore", "restored": "restore", "restoring": "restore",
+    "fix": "fix", "fixes": "fix", "fixed": "fix", "fixing": "fix",
+    "correct": "correct", "corrects": "correct", "corrected": "correct", "correcting": "correct",
+    "correction": "correct", "corrections": "correct",
+    "repair": "repair", "repairs": "repair", "repaired": "repair", "repairing": "repair",
+    "revise": "revise", "revises": "revise", "revised": "revise", "revising": "revise",
+    "revision": "revise", "revisions": "revise",
+    "accept": "accept", "accepts": "accept", "accepted": "accept", "accepting": "accept",
+    "reject": "reject", "rejects": "reject", "rejected": "reject", "rejecting": "reject",
+    "break": "break", "breaks": "break", "broke": "break", "broken": "break", "breaking": "break",
+    "implement": "implement", "implements": "implement", "implemented": "implement", "implementing": "implement",
+    "enable": "enable", "enables": "enable", "enabled": "enable", "enabling": "enable",
+    "disable": "disable", "disables": "disable", "disabled": "disable", "disabling": "disable",
+    "scan": "scan", "scans": "scan", "scanned": "scan", "scanning": "scan",
+    "select": "select", "selects": "select", "selected": "select", "selecting": "select",
+    "paste": "paste", "pastes": "paste", "pasted": "paste", "pasting": "paste",
+    "insert": "insert", "inserts": "insert", "inserted": "insert", "inserting": "insert",
+    "insertion": "insert", "insertions": "insert",
+    "extract": "extract", "extracts": "extract", "extracted": "extract", "extracting": "extract",
+    "normalize": "normalize", "normalizes": "normalize", "normalized": "normalize", "normalizing": "normalize",
+    "validate": "validate", "validates": "validate", "validated": "validate", "validating": "validate",
+    "validation": "validate", "validations": "validate", "validator": "validate", "validators": "validate",
+    "sanitize": "sanitize", "sanitizes": "sanitize", "sanitized": "sanitize", "sanitizing": "sanitize",
+    "sanitization": "sanitize", "sanitizations": "sanitize", "sanitizer": "sanitize", "sanitizers": "sanitize",
+    "enqueue": "enqueue", "enqueues": "enqueue", "enqueued": "enqueue", "enqueuing": "enqueue",
+}
+
+_SELECTED_OBJECT_MODIFIER = re.compile(
+    r"\bselected\s+(?!a\b|an\b|the\b|to\b|by\b|from\b|via\b|into\b)"
+    r"[A-Za-z][A-Za-z0-9_-]*\b",
+    re.IGNORECASE,
+)
+_SELECTED_AFTER_DETERMINER = re.compile(
+    r"\b(?:a|an|the|this|that|these|those|my|your|our|their)\s+"
+    r"selected\s+[A-Za-z][A-Za-z0-9_-]*\b",
+    re.IGNORECASE,
+)
+
+
+_SCOPE_CONTEXT = re.compile(
+    r"\b(?:in|within|under|across|from)\s+"
+    r"(?:(?:the|this|that|my|our|their|current)\s+)*"
+    r"([A-Za-z][A-Za-z0-9_-]*)\s+"
+    r"(module|package|directory|folder|workspace|repository|repo)\b",
+    re.IGNORECASE,
+)
+_WORKSPACE_CONTEXT = re.compile(
+    r"\b(?:in|within|under|across|from)\s+"
+    r"(?:(?:the|this|that|my|our|their|current)\s+)*"
+    r"(workspace|repository|repo)\b",
+    re.IGNORECASE,
+)
+_QUALIFIED_WORKSPACE_CONTEXT = re.compile(
+    r"\b(?P<modifier>live|main|primary|secondary|active|test|beta|"
+    r"production|development)\s+(?P<scope>workspace|branch|copy|build|version)\b",
+    re.IGNORECASE,
+)
+_PLATFORM_CONTEXT = re.compile(
+    r"\b(?:on|for|under|within)\s+(?P<platform>windows|mac(?:os)?|linux)\b",
+    re.IGNORECASE,
+)
+_SOURCE_LOOKUP_CONTEXT = re.compile(
+    r"\b(?:source|files?|implementation|code)\s+(?:for|of|behind)\b",
+    re.IGNORECASE,
+)
+_COMPONENT_OWNERSHIP_LOOKUP = re.compile(
+    r"\b(?:where|which|what)\b.{0,120}\b"
+    r"(?:implemented|defined|located|handled|owned|lives|resides)\b"
+    r"|\b(?:find|locate|show|identify|trace)\b.{0,60}\b"
+    r"(?:implementation|source|definition|owner|module|component)\b"
+    r"(?:.{0,80}\b(?:for|of|behind)\b)?",
+    re.IGNORECASE,
+)
+_NEGATIVE_EXISTENCE = re.compile(
+    r"\b(?P<subject>[A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z][A-Za-z0-9_-]*)*)\s+"
+    r"(?:that\s+|which\s+)?(?:does\s+not|doesn't|do\s+not|don't|"
+    r"did\s+not|didn't|never)\s+exist\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_EXISTENCE_CLAUSE = re.compile(
+    r"\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never)\s+exist"
+    r"(?:\s+[A-Za-z][A-Za-z0-9_-]*)?",
+    re.IGNORECASE,
+)
+
+
+def query_requests_component_ownership(query: str) -> bool:
+    """Identify source-location questions, distinct from requests to build code."""
+    return bool(_COMPONENT_OWNERSHIP_LOOKUP.search(str(query or "")))
+
+
+def query_term_roles(query_terms: List[str], *, raw_query: str = "") -> Dict[str, object]:
+    """Separate functional anchors from scope and source-lookup context.
+
+    Stop words and task-structure terms are excluded from concepts. The helper
+    does not globally discard generic words or infer synonyms/outcomes. It
+    labels context only when the original query places a term in a scope or
+    source-lookup phrase. Action canonicalization is limited to recognized
+    inflections; implementation wording in a source-location question is
+    treated as lookup intent rather than an application action.
+    """
+    normalized = {
+        str(term or "").strip().casefold()
+        for term in query_terms
+        if str(term or "").strip()
+    }
+    actions = {
+        _ACTION_TERM_CANONICAL[term]
+        for term in normalized
+        if term in _ACTION_TERM_CANONICAL
+    }
+    if "correct" in actions and raw_query:
+        # A branch-neutrality instruction uses "correct" as an adjective.
+        action_text = re.sub(
+            r"\bdo not choose which (?:branch|path|implementation) is correct\b",
+            "", raw_query, flags=re.IGNORECASE,
+        )
+        if action_text != raw_query and not any(
+            _ACTION_TERM_CANONICAL.get(word) == "correct"
+            for word in re.findall(r"[a-z]+", action_text.casefold())
+        ):
+            actions.discard("correct")
+    # Treat "map" as a functional action only when the query explicitly
+    # describes printed-to-physical page mapping. In unrelated contexts it
+    # remains an ordinary lexical concept.
+    page_mapping_context = bool(
+        raw_query
+        and re.search(r"\bmap(?:s|ped|ping)?\b", raw_query, re.IGNORECASE)
+        and re.search(r"\bprinted\b", raw_query, re.IGNORECASE)
+        and re.search(r"\bphysical\b", raw_query, re.IGNORECASE)
+        and re.search(r"\bpages?\b", raw_query, re.IGNORECASE)
+    )
+    if page_mapping_context:
+        actions.add("map")
+    if (
+        "select" in actions
+        and raw_query
+        and not re.search(r"\bselect(?:s|ing)?\b", raw_query, re.IGNORECASE)
+        and (
+            bool(_SELECTED_AFTER_DETERMINER.search(raw_query))
+            or (
+                bool(actions - {"select"})
+                and bool(_SELECTED_OBJECT_MODIFIER.search(raw_query))
+            )
+        )
+    ):
+        # In phrases such as "paste a selected annotation", selected describes
+        # the input object; it is not a second requested action. Keep the
+        # genuine past-tense verb form ("we selected an annotation") because
+        # it is followed by an article and does not match the modifier pattern.
+        actions.discard("select")
+        normalized.discard("select")
+    ownership_lookup = query_requests_component_ownership(raw_query)
+    ownership_intent_terms = set()
+    if ownership_lookup:
+        actions.discard("implement")
+        ownership_intent_terms = normalized.intersection({
+            "implement", "implemented", "implementation",
+        })
+    concepts = normalized - _STOP_WORDS - actions - ownership_intent_terms
+    contextual_terms = set(ownership_intent_terms)
+    negated_subject_terms = set()
+    negative_existence = False
+    if raw_query:
+        context_patterns = (_SCOPE_CONTEXT, _WORKSPACE_CONTEXT, _SOURCE_LOOKUP_CONTEXT)
+        for pattern in context_patterns:
+            for match in pattern.finditer(raw_query):
+                contextual_terms.update(
+                    part.casefold()
+                    for part in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", match.group(0))
+                )
+        for pattern in (_QUALIFIED_WORKSPACE_CONTEXT, _PLATFORM_CONTEXT):
+            for match in pattern.finditer(raw_query):
+                contextual_terms.update(
+                    part.casefold()
+                    for part in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", match.group(0))
+                )
+        # QueryParser canonicalizes "note" to "notes".
+        if "note" in contextual_terms:
+            contextual_terms.add("notes")
+        negative_match = _NEGATIVE_EXISTENCE.search(raw_query)
+        if negative_match:
+            negative_existence = True
+            negated_subject_terms.update(
+                part.casefold()
+                for part in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", negative_match.group("subject"))
+            )
+            clause_match = _NEGATIVE_EXISTENCE_CLAUSE.search(raw_query)
+            if clause_match:
+                contextual_terms.update(
+                    part.casefold()
+                    for part in re.findall(r"[A-Za-z][A-Za-z0-9_-]*", clause_match.group(0))
+                )
+    context_terms = normalized.intersection(contextual_terms)
+    functional_subjects = concepts - contextual_terms
+    negated_subjects = functional_subjects.intersection(negated_subject_terms)
+    positive_functional_subjects = functional_subjects - negated_subjects
+    return {
+        "concepts": sorted(concepts),
+        "actions": sorted(actions),
+        "context_terms": sorted(context_terms),
+        "functional_subjects": sorted(functional_subjects),
+        "negative_existence": negative_existence,
+        "negated_subjects": sorted(negated_subjects),
+        "positive_functional_subjects": sorted(positive_functional_subjects),
+        "requires_functional_grounding": bool(actions or positive_functional_subjects),
+    }
+
+
+def query_requests_callable_locality(query: str) -> bool:
+    """Return whether the query asks for behavior at callable granularity.
+
+    Explicit function/method wording and recognized action verbs require a
+    function or method candidate. A class-only lexical hit cannot satisfy an
+    action request such as "add an annotation".
+    """
+    parsed = QueryParser.parse(str(query or ""))
+    terms = {str(term).casefold() for term in parsed.terms if term}
+    roles = query_term_roles(parsed.terms, raw_query=query)
+    return bool(roles["actions"] or terms.intersection({
+        "function", "functions", "method", "methods", "callable", "callables",
+    }))
+
 # ---------------------------------------------------------------------------
 # Compiled patterns
 # ---------------------------------------------------------------------------
@@ -215,6 +448,13 @@ _RE_FILE_PATH = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+def query_file_paths(query: str) -> List[str]:
+    """Return file paths explicitly written in a query, without trailing punctuation."""
+    return [
+        _strip_trailing_punctuation(match.group(0).strip())
+        for match in _RE_FILE_PATH.finditer(str(query or ""))
+    ]
 
 # PECS_ID reference
 _RE_PECS_ID = re.compile(r"PECS_ID:[A-Za-z_][A-Za-z0-9_.]*")
@@ -244,6 +484,10 @@ _RE_PUNCT_ONLY = re.compile(r"^[^a-zA-Z0-9_]+$")
 # ---------------------------------------------------------------------------
 
 _SECTION_HEADERS: Dict[str, str] = {
+    # ChatGPT exports commonly wrap their actual user prompt in a "My request"
+    # heading after attachment metadata. Keep that request as the retrieval
+    # signal while retaining the complete raw prompt and all other sections.
+    "my request": "request",
     "task id": "task_id",
     "task": "task_id",
     "mandatory read": "mandatory_reads",
@@ -305,6 +549,9 @@ class QueryParseResult:
     raw_query: str = ""
     """The original query string."""
 
+    acronym_compounds: Dict[str, List[str]] = field(default_factory=dict)
+    """Whole acronym compounds and their parser-added fragments for retrieval."""
+
     def to_dict(self) -> Dict[str, object]:
         return {
             "terms": self.terms,
@@ -349,30 +596,39 @@ class QueryParser:
 
         # 1. Detect sections from line-oriented structure
         sections = cls._detect_sections(query)
+        # A wrapped chat prompt can contain attachment titles, temporary
+        # screenshot paths, and tool boilerplate before its actual request.
+        # Those remain available in ``raw_query`` and ``sections`` as evidence,
+        # but must not compete equally with the user's request for locality.
+        # Prompts without this explicit wrapper retain the legacy whole-prompt
+        # behavior.
+        request_items = sections.get("request")
+        term_source = "\n".join(request_items) if request_items else query
+        result.acronym_compounds = cls._acronym_compounds(term_source)
 
         # 2. Extract preserved patterns (before tokenization of remaining text)
         preserved_terms: List[str] = []
 
         # File paths
-        for match in _RE_FILE_PATH.finditer(query):
+        for match in _RE_FILE_PATH.finditer(term_source):
             preserved_terms.append(match.group(0).strip().lower())
 
         # PECS_ID references
-        for match in _RE_PECS_ID.finditer(query):
+        for match in _RE_PECS_ID.finditer(term_source):
             preserved_terms.append(match.group(0).lower())
 
         # Task IDs
-        for match in _RE_TASK_ID.finditer(query):
+        for match in _RE_TASK_ID.finditer(term_source):
             preserved_terms.append(match.group(0).lower().replace(" ", "-"))
 
         # Quoted identifiers
-        for match in _RE_QUOTED.finditer(query):
+        for match in _RE_QUOTED.finditer(term_source):
             inner = match.group(1).strip()
             if inner:
                 preserved_terms.append(inner.lower())
 
         # 3. Tokenize remaining text
-        tokens = cls._tokenize(query)
+        tokens = cls._tokenize(term_source)
 
         # 4. Filter tokens
         clean_terms: List[str] = []
@@ -383,6 +639,7 @@ class QueryParser:
             token = _strip_trailing_punctuation(token)
             if not token:
                 continue
+            token = _ACTION_TERM_CANONICAL.get(token, token)
             # Skip punctuation/numbered-only tokens
             if _is_junk_token(token):
                 continue
@@ -393,7 +650,11 @@ class QueryParser:
             if len(token) < cls.MIN_TERM_LENGTH:
                 continue
             # Skip stop words
-            if token in _STOP_WORDS:
+            if token in _STOP_WORDS and token not in {
+                "note", "notes", "manager", "provider", "service", "factory", "builder",
+                "add", "create", "remove", "delete", "update", "restore", "fix",
+                "complete", "accept", "reject", "break", "implement", "enable", "disable",
+            }:
                 continue
             if token not in seen:
                 seen.add(token)
@@ -417,6 +678,43 @@ class QueryParser:
         }
 
         return result
+
+    @classmethod
+    def search_terms(cls, query: str) -> List[str]:
+        """Return retrieval terms without treating acronym parts as synonyms.
+
+        ``parse`` keeps its expanded terms for source-symbol discovery and
+        compatibility. Broad correlation uses this narrower view so a library
+        name such as ``OpenCV`` remains one concept instead of ``open`` + ``cv``.
+        """
+        parsed = cls.parse(query)
+        fragments = {
+            fragment
+            for values in parsed.acronym_compounds.values()
+            for fragment in values
+        }
+        return [term for term in parsed.terms if term not in fragments]
+
+    @classmethod
+    def _acronym_compounds(cls, text: str) -> Dict[str, List[str]]:
+        compounds: Dict[str, List[str]] = {}
+        for raw in str(text or "").split():
+            token = _strip_trailing_punctuation(raw.strip())
+            if not token:
+                continue
+            expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", token)
+            expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", expanded)
+            parts = expanded.split()
+            acronym_parts = [
+                part.casefold() for part in parts
+                if len(part) >= 2 and part.isupper()
+            ]
+            if acronym_parts:
+                compounds[token.casefold()] = [
+                    part.casefold() for part in parts
+                    if part.casefold() != token.casefold()
+                ]
+        return compounds
 
     @classmethod
     def _detect_sections(cls, query: str) -> Dict[str, List[str]]:
@@ -482,11 +780,17 @@ class QueryParser:
 
     @classmethod
     def _tokenize(cls, text: str) -> List[str]:
-        """Split text into lowercased tokens."""
+        """Split text into lowercase tokens, preserving and expanding identifiers."""
         tokens: List[str] = []
         for part in text.split():
             stripped = part.strip()
             if not stripped:
                 continue
             tokens.append(stripped.lower())
+            # The source index tokenizes CamelCase identifiers into words. Keep
+            # the original query token for compatibility, and add the same
+            # identifier parts so exact names can meet the index directly.
+            expanded = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", stripped)
+            expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", expanded)
+            tokens.extend(token.lower() for token in expanded.split() if token != stripped)
         return tokens

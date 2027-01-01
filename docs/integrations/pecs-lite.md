@@ -16,9 +16,16 @@ PECS-LITE is the compatibility layer between AI consumers and the canonical PECS
 - `runtime_interface`: `stateless_query`
 - `validation_state`: `read_only`
 - `runtime_mode`: `read_only`
-- `artifact_writes`: `0`
+- `artifact_writes`: `0` (PECS continuity artifacts; see `forensic_diagnostic`)
 - `authority_source`: `PECS-PRO Query Pipeline`
 - `inferred`: `false`
+
+`read_only` describes continuity and authority behaviour. It does not mean the
+process performs no filesystem writes: the adapter appends one bounded,
+diagnostic consultation record to
+`.pecs/logs/forensic_query_consultations.jsonl` (plus runtime telemetry). The
+projection discloses that append in `forensic_diagnostic` with `path`,
+`persisted`, `record_bytes` and `request_id`.
 
 ## Output Sections
 
@@ -29,6 +36,7 @@ PECS-LITE is the compatibility layer between AI consumers and the canonical PECS
 - `secondary_neighbors`
 - `pecs_lite_status`
 - `pecs_lite_telemetry`
+- `forensic_diagnostic`
 - `final_emission_observability`
 - `query_pipeline` (correlation and navigation graph metadata)
 - `diagnostics`

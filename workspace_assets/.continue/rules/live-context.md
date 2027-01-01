@@ -7,17 +7,21 @@ context for continuity decisions.
 
 ## Principle
 
-Always prefer PECS-provided runtime context over historical or speculative
-information.
+Use PECS-provided context as candidate evidence, not as a final locality or
+engineering decision.
 
 ## Guidance
 
-- Query PECS using `pecs consult` before inspecting workspace files.
-- Treat the returned `runtime_targets` as the primary source of truth for locality.
-- Restrict search expansion to cases where returned targets are ambiguous.
+- Resolve the actual task from the conversation and established context before
+  consulting PECS. Ask the user if the task is materially ambiguous.
+- Query PECS with a concise, task-specific locality question based on supported
+  facts; do not forward a full transcript or attachment placeholder.
+- Treat returned targets as candidates, then verify relevance in current source
+  and callers.
+- Expand inspection when the request or source evidence leaves a material gap.
 - Avoid workspace crawling unless PECS-provided locality is insufficient.
 
 ## Reminder
 
-Live context is not a substitute for PECS authority; it is a scoped retrieval
-signal based on evidence within the workspace graph.
+Live context is not a substitute for source verification or the consumer's
+engineering decision. Retrieval and integrity failures remain failures.

@@ -1,33 +1,65 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import ast
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from datetime import datetime, timezone
 import time
 from runtime.runtime_telemetry import emit_runtime_event
+from integrations.conversation_history import (
+    candidate_history_evidence_by_node,
+    lookup_history,
+)
+from pecs_pro.secure_fs import (
+    ManagedArtifactReadError,
+    managed_artifact_max_bytes,
+    read_workspace_artifact,
+)
 
 
 class PECSProQueryAdapter:
     """PECS-PRO query adapter for stateless locality projection."""
 
-    def __init__(self, workspace_root: Path):
+    def __init__(self, workspace_root: Path, *, no_write: bool = False):
         self.workspace_root = Path(workspace_root).resolve()
         self.pecs_root = self.workspace_root / ".pecs"
         self.continuity_dir = self.pecs_root / "continuity"
+        self.no_write = bool(no_write)
+        self.artifact_read_status: Dict[str, Dict[str, Any]] = {}
         self._load_artifacts()
 
     def _load_json(self, path: Path, default: Any = None) -> Any:
         if default is None:
             default = {}
-        if not path.exists():
+        try:
+            relative = Path(path).absolute().relative_to(self.workspace_root).as_posix()
+        except ValueError:
             return default
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+            raw, metadata = read_workspace_artifact(
+                self.workspace_root,
+                relative,
+                max_bytes=managed_artifact_max_bytes(relative),
+            )
+        except ManagedArtifactReadError as exc:
+            state = "missing" if exc.reason == "artifact_missing" else "unavailable"
+            self.artifact_read_status[relative] = {"state": state, "reason": exc.reason}
             return default
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.artifact_read_status[relative] = {"state": "invalid", "reason": "malformed_json"}
+            return default
+        self.artifact_read_status[relative] = {
+            "state": "loaded", "size_bytes": len(raw),
+            "mtime_ns": metadata.st_mtime_ns,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        return value
 
     def _load_artifacts(self) -> None:
         self.active_context = self._load_json(
@@ -56,30 +88,72 @@ class PECSProQueryAdapter:
                 "updated_at": "",
             },
         )
-        emit_runtime_event(
-            subsystem="ARTIFACT_LOADING",
-            event="continuity_artifacts_loaded",
-            payload={
-                "workspace_root": str(self.workspace_root),
-                "artifact_count": len(
-                    [
-                        self.active_context,
-                        self.compact_bundle,
-                        self.locality_index,
-                        self.topology_compact,
-                        self.locality_state,
-                        self.active_topology,
-                        self.engineering_continuity,
-                    ]
-                ),
-                "retrieval_ready": self._runtime_observability_available(),
-            },
-            workspace_root=self.workspace_root,
-        )
+        history_index_path = self.continuity_dir / "conversation_history_index.json"
+        self.conversation_history_index = self._load_json(history_index_path, {})
+        history_index_state = self.artifact_read_status.get(
+            ".pecs/continuity/conversation_history_index.json", {}
+        ).get("state", "unknown")
+        self.conversation_history_index_present = history_index_state != "missing"
+        if not isinstance(self.conversation_history_index, dict):
+            self.conversation_history_index = {}
+        # Progress summaries may be appended after the last full continuity
+        # export. Merge only these compact records from their source artifact
+        # at query time; do not rewrite generated indexes or reinterpret them
+        # as transcript turns / user outcomes.
+        history_path = self.pecs_root / "ai_chat_history.json"
+        raw_history = self._load_json(history_path, [])
+        if isinstance(raw_history, list):
+            raw_progress = [
+                item for item in raw_history
+                if isinstance(item, dict) and item.get("event_type") == "chat_event"
+            ]
+            if raw_progress:
+                from integrations.conversation_history import build_index
+                live_progress = build_index(raw_progress).get("progress_events", [])
+                existing = self.conversation_history_index.get("progress_events", [])
+                existing = existing if isinstance(existing, list) else []
+                by_event_id = {
+                    str(item.get("event_id") or ""): item
+                    for item in existing if isinstance(item, dict) and item.get("event_id")
+                }
+                for item in live_progress:
+                    if isinstance(item, dict) and item.get("event_id"):
+                        by_event_id[str(item["event_id"])] = item
+                self.conversation_history_index["progress_events"] = sorted(
+                    by_event_id.values(),
+                    key=lambda item: (str(item.get("source") or ""), str(item.get("event_id") or "")),
+                )
+                self.conversation_history_index["progress_event_count"] = len(by_event_id)
+                self.conversation_progress_source_state = "source_artifact_merged_read_only"
+            else:
+                self.conversation_progress_source_state = "no_chat_events_in_source_artifact"
+        else:
+            self.conversation_progress_source_state = "source_artifact_unavailable"
+        if not self.no_write:
+            emit_runtime_event(
+                subsystem="ARTIFACT_LOADING",
+                event="continuity_artifacts_loaded",
+                payload={
+                    "workspace_root": str(self.workspace_root),
+                    "artifact_count": len(
+                        [
+                            self.active_context,
+                            self.compact_bundle,
+                            self.locality_index,
+                            self.topology_compact,
+                            self.locality_state,
+                            self.active_topology,
+                            self.engineering_continuity,
+                        ]
+                    ),
+                    "retrieval_ready": self._runtime_observability_available(),
+                },
+                workspace_root=self.workspace_root,
+            )
 
     def _runtime_observability_available(self) -> bool:
         health = self._load_json(self.pecs_root / "daemon_health.json", {})
-        return bool(isinstance(health, dict) and health.get("retrieval_ready", False))
+        return isinstance(health, dict) and health.get("retrieval_ready") is True
 
     def _symbol_index(self) -> Dict[str, Dict[str, Any]]:
         index: Dict[str, Dict[str, Any]] = {}
@@ -123,7 +197,14 @@ class PECSProQueryAdapter:
         }
 
     def _bounded_ast_symbols(self, file_path: str) -> Dict[str, List[str]]:
+        file_path = self._normalize_path(file_path)
+        if not file_path:
+            return {"classes": [], "methods": [], "functions": []}
         abs_path = (self.workspace_root / file_path).resolve()
+        try:
+            abs_path.relative_to(self.workspace_root)
+        except ValueError:
+            return {"classes": [], "methods": [], "functions": []}
         if not abs_path.exists() or not abs_path.is_file() or abs_path.suffix != ".py":
             return {"classes": [], "methods": [], "functions": []}
 
@@ -443,14 +524,10 @@ class PECSProQueryAdapter:
         self._load_artifacts()
 
     def _normalize_path(self, path: str) -> str:
-        if not path:
-            return ""
-        normalized = path.replace("\\", "/").strip()
-        normalized = re.sub(r"^\.\/", "", normalized)
-        normalized = normalized.replace(
-            str(self.workspace_root).replace("\\", "/") + "/", ""
-        )
-        return normalized
+        """Return a workspace-confined relative path, or "" when it escapes."""
+        from pecs_query.evidence_contract import contained_relative_path
+
+        return contained_relative_path(self.workspace_root, path)
 
     def _build_file_map(self) -> Dict[str, str]:
         mapping: Dict[str, str] = {}
@@ -653,11 +730,16 @@ class PECSProQueryAdapter:
             for path, score in (engineering_lookup.get("locality_authority_scores", {}) or {}).items()
             if self._normalize_path(str(path or ""))
         }
-        file_set.update(accepted_scores.keys())
-        file_set.update(runtime_confirmed_scores.keys())
-        file_set.update(survivability_scores.keys())
-        file_set.update(authority_scores.keys())
-
+        # Continuity score maps (accepted/survivability/authority) provide
+        # CONTEXTUAL/RANKING evidence only. They must NOT introduce files into
+        # the candidate universe: a historical continuity locality plus file
+        # existence plus chain membership is not current structural/runtime
+        # evidence and therefore cannot create a current candidate. The
+        # candidate universe is grounded exclusively in current evidence above
+        # (locality index, topology edges, active objects, runtime-touched
+        # files, compact bundle entries).
+        # tier_2_continuity for an independently-surfaced candidate is still
+        # computed below from these maps.
         canonical_clusters = []
         cluster_shares: Dict[str, float] = {}
         if isinstance(self.engineering_continuity, dict):
@@ -678,41 +760,13 @@ class PECSProQueryAdapter:
             share = max(0.0, min(1.0, share))
             if share > 0.0:
                 cluster_shares[path] = max(cluster_shares.get(path, 0.0), share)
-                file_set.add(path)
 
         chain_records = self.engineering_continuity.get("active_engineering_chains", []) if isinstance(self.engineering_continuity, dict) else []
-        error_object_correlation: Dict[str, float] = {}
-        unresolved_penalty: Dict[str, float] = {}
-        fix_validation: Dict[str, float] = {}
-        max_chain_count: Dict[str, int] = {}
-        for chain in chain_records:
-            if not isinstance(chain, dict):
-                continue
-            accepted_locality = self._normalize_path(str(chain.get("accepted_locality", "") or ""))
-            attempted_locality = self._normalize_path(str(chain.get("attempted_locality", "") or ""))
-            runtime_candidate = self._normalize_path(str(chain.get("runtime_authority_candidate", "") or ""))
-            for loc in (accepted_locality, attempted_locality, runtime_candidate):
-                if loc:
-                    max_chain_count[loc] = max_chain_count.get(loc, 0) + 1
-                    file_set.add(loc)
-            if attempted_locality:
-                error_object_correlation[attempted_locality] = error_object_correlation.get(attempted_locality, 0.0) + 1.0
-            if accepted_locality and bool(chain.get("accepted_followup", False)):
-                fix_validation[accepted_locality] = fix_validation.get(accepted_locality, 0.0) + 1.0
-            unresolved_locations = chain.get("unresolved_locality", []) or []
-            if isinstance(unresolved_locations, list):
-                for loc in unresolved_locations:
-                    normalized = self._normalize_path(str(loc or ""))
-                    if normalized:
-                        unresolved_penalty[normalized] = unresolved_penalty.get(normalized, 0.0) + 1.0
-                        file_set.add(normalized)
-            if bool(chain.get("unresolved_persistence", False)) and accepted_locality:
-                unresolved_penalty[accepted_locality] = unresolved_penalty.get(accepted_locality, 0.0) + 1.0
-
+        # Historical continuity records have no independently verified
+        # validation producer. Keep their facts advisory until typed evidence
+        # with independent provenance is available; never infer validation
+        # authority from repetition, outcomes, runtime claims, or correlations.
         max_touch = max(touch_counter.values()) if touch_counter else 0
-        max_correlation = max(error_object_correlation.values()) if error_object_correlation else 0.0
-        max_fix_validation = max(fix_validation.values()) if fix_validation else 0.0
-        max_unresolved = max(unresolved_penalty.values()) if unresolved_penalty else 0.0
 
         runtime_neighborhood = set(self.runtime_confirmed_neighborhood_lookup(max_neighbors=max_files * 2))
         ownership_focus = self.ownership_locality_lookup()
@@ -778,13 +832,13 @@ class PECSProQueryAdapter:
                 3,
             )
 
-            tier_3_user_confirmed = round(runtime_confirmed_scores.get(file_path, 0.0), 3)
-            tier_3_error_object = round((error_object_correlation.get(file_path, 0.0) / max_correlation), 3) if max_correlation > 0 else 0.0
-            tier_3_fix_validation = round((fix_validation.get(file_path, 0.0) / max_fix_validation), 3) if max_fix_validation > 0 else 0.0
-            unresolved_norm = round((unresolved_penalty.get(file_path, 0.0) / max_unresolved), 3) if max_unresolved > 0 else 0.0
-            rejected_norm = round(min(1.0, rejected_scores.get(file_path, 0.0)), 3)
-            tier_3_validation_raw = (tier_3_user_confirmed + tier_3_error_object + tier_3_fix_validation) / 3.0
-            tier_3_validation = round(max(0.0, tier_3_validation_raw - (0.35 * unresolved_norm) - (0.25 * rejected_norm)), 3)
+            tier_3_user_confirmed = 0.0
+            tier_3_error_object = 0.0
+            tier_3_fix_validation = 0.0
+            unresolved_norm = 0.0
+            rejected_norm = 0.0
+            tier_3_validation_raw = 0.0
+            tier_3_validation = 0.0
 
             tier_scores = {
                 "tier_0_static": tier_0_static,
@@ -1079,6 +1133,358 @@ class PECSProQueryAdapter:
             ),
         }
 
+    def conversation_history_lookup(self, query: str = "", thread_ids=None,
+                                    limit: int = 25, offset: int = 0,
+                                    full_text: bool = False) -> Dict[str, Any]:
+        history_status = self.artifact_read_status.get(
+            ".pecs/continuity/conversation_history_index.json", {}
+        )
+        if history_status.get("state") in {"unavailable", "invalid"}:
+            return {
+                "schema": "pecs.history_audit.v1",
+                "source_state": "index_unavailable",
+                "events": [], "event_count": 0,
+                "reason": "conversation history index is unavailable or invalid",
+            }
+        result = lookup_history(self.conversation_history_index, query,
+                                thread_ids or (), limit, offset, full_text)
+        if not self.conversation_history_index_present:
+            result["source_state"] = "index_missing"
+        result["progress_event_source_state"] = getattr(
+            self, "conversation_progress_source_state", "unknown"
+        )
+        return result
+
+    def edit_journal_lookup(self, event_ids=None) -> Dict[str, Any]:
+        relative = ".pecs/continuity/edit_journal.jsonl"
+        try:
+            raw, metadata = read_workspace_artifact(
+                self.workspace_root, relative,
+                max_bytes=managed_artifact_max_bytes(relative),
+            )
+        except ManagedArtifactReadError as exc:
+            return {
+                "schema": "pecs.edit_journal_lookup.v1",
+                "source_state": (
+                    "journal_missing" if exc.reason == "artifact_missing"
+                    else "journal_unavailable"
+                ),
+                "artifact": relative,
+                "events": [],
+                "event_count": 0,
+                "reason": "edit journal is missing or could not be safely read",
+            }
+        from io import BytesIO
+
+        requested = {
+            str(event_id).strip()
+            for event_id in (event_ids or [])
+            if str(event_id).strip()
+        }
+        selected: List[Dict[str, Any]] = []
+        total_event_count = 0
+        max_records = 250_000
+        max_line_bytes = 1024 * 1024
+        partial_reason = None
+        for line_number, raw_line in enumerate(BytesIO(raw), 1):
+            if len(raw_line) > max_line_bytes:
+                partial_reason = "record_byte_limit"
+                break
+            if not raw_line.strip():
+                continue
+            if total_event_count >= max_records:
+                partial_reason = "record_count_limit"
+                break
+            try:
+                event = json.loads(raw_line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ValueError(
+                    f"Invalid edit journal record at line {line_number}"
+                ) from exc
+            if not isinstance(event, dict):
+                raise ValueError(
+                    f"Edit journal record at line {line_number} is not an object"
+                )
+            total_event_count += 1
+            if event_ids is None or str(event.get("event_id") or "") in requested:
+                selected.append(event)
+        state = "partial" if partial_reason else "available"
+        return {
+            "schema": "pecs.edit_journal_lookup.v1",
+            "source_state": state,
+            "artifact": relative,
+            "events": selected,
+            "event_count": len(selected),
+            "total_event_count": total_event_count,
+            "selection": "explicit_event_ids" if event_ids is not None else "all",
+            "coverage": {
+                "state": state,
+                "scanned_record_count": total_event_count,
+                "stop_reason": partial_reason,
+                "artifact_sha256": hashlib.sha256(raw).hexdigest(),
+                "digest_scope": "complete_bounded_artifact_bytes",
+                "artifact_mtime_ns": metadata.st_mtime_ns,
+            },
+        }
+
+    def locality_access_evidence_by_node(
+        self, candidates, *, now: Optional[float] = None,
+        lookback_days: int = 30, limit: int = 3,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Bind recent caller-reported access only to the exact current locality."""
+        history_path = self.pecs_root / "ai_chat_history.json"
+        entries = self._load_json(history_path, [])
+        if not isinstance(entries, list):
+            entries = []
+        now_ts = float(now if now is not None else time.time())
+        cutoff = now_ts - max(1, int(lookback_days)) * 86400
+
+        def workspace_relative(value: Any) -> str:
+            if not isinstance(value, str) or not value.strip():
+                return ""
+            path = Path(value)
+            if path.is_absolute():
+                try:
+                    path = path.resolve().relative_to(self.workspace_root)
+                except (OSError, ValueError):
+                    return ""
+            if ".." in path.parts:
+                return ""
+            return path.as_posix()
+
+        by_node: Dict[str, Dict[str, Any]] = {}
+        for candidate in candidates or []:
+            if not isinstance(candidate, dict):
+                continue
+            node_id = str(candidate.get("node_id") or "").strip()
+            file_path = workspace_relative(candidate.get("file"))
+            source_hash = str(candidate.get("source_sha256") or "").lower()
+            node_range = candidate.get("line_range")
+            class_name = str(candidate.get("probable_class") or "").strip()
+            method_name = str(candidate.get("probable_method") or "").strip()
+            if not node_id or not file_path:
+                continue
+            exact: List[Dict[str, Any]] = []
+            file_only: List[Dict[str, Any]] = []
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("event_type") != "locality_access":
+                    continue
+                access = entry.get("locality_access")
+                if not isinstance(access, dict) or access.get("schema") != "pecs.locality_access.v1":
+                    continue
+                if workspace_relative(access.get("path")) != file_path:
+                    continue
+                try:
+                    ts = float(entry.get("ts"))
+                except (TypeError, ValueError):
+                    continue
+                if ts < cutoff or ts > now_ts:
+                    continue
+                pointer = {
+                    "artifact": ".pecs/ai_chat_history.json",
+                    "event_id": str(entry.get("event_id") or "") or None,
+                    "source": str(entry.get("source") or "unknown"),
+                    "signal": str(access.get("signal") or "unknown"),
+                    "observed_at": str(access.get("observed_at") or ""),
+                    "file": file_path,
+                    "path": file_path,
+                    "line_range": access.get("line_range"),
+                    "source_sha256": access.get("source_sha256"),
+                    "file_mtime_ns": access.get("file_mtime_ns"),
+                    "file_modified_at": access.get("file_modified_at"),
+                    "age_days": round((now_ts - ts) / 86400, 2),
+                    "producer": access.get("producer", "mcp_consumer"),
+                    "attribution": access.get("attribution", "caller_reported"),
+                }
+                access_range = access.get("line_range")
+                if not isinstance(access_range, dict):
+                    file_only.append(pointer)
+                    continue
+                if not source_hash or str(access.get("source_sha256") or "").lower() != source_hash:
+                    continue
+                if not isinstance(node_range, dict):
+                    continue
+                try:
+                    node_start, node_end = int(node_range["start"]), int(node_range["end"])
+                    access_start = int(access_range["start"])
+                    access_end = int(access_range["end"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if node_start <= access_start <= access_end <= node_end:
+                    exact.append(pointer)
+            exact.sort(key=lambda item: item["observed_at"], reverse=True)
+            file_only.sort(key=lambda item: item["observed_at"], reverse=True)
+            by_node[node_id] = {
+                "state": "candidate_range_supported" if exact else (
+                    "file_level_only" if file_only else "unknown"
+                ),
+                "reason": (
+                    "recent access pointer matches current file hash and candidate range"
+                    if exact else "file access is known but not bound to this exact source range"
+                    if file_only else "no recent access event matched this current candidate"
+                ),
+                "candidate_node_id": node_id,
+                "candidate_range": node_range,
+                "candidate_symbol": ".".join(
+                    part for part in (class_name, method_name) if part
+                ),
+                "lookback_days": max(1, int(lookback_days)),
+                "exact_record_count": len(exact),
+                "file_record_count": len(file_only),
+                "records": exact[:max(0, int(limit))],
+                "file_level_records": file_only[:max(0, int(limit))],
+            }
+        return by_node
+
+    def candidate_edit_recency_by_node(
+        self, candidates, edit_events, *, now: Optional[float] = None,
+        lookback_days: int = 30, limit: int = 2,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Return exact journaled edits or clearly file-scoped mtime fallback."""
+        now_ts = float(now if now is not None else time.time())
+        window = max(1, int(lookback_days)) * 86400
+        cutoff = now_ts - window
+
+        def workspace_relative(value: Any) -> str:
+            if not isinstance(value, str) or not value.strip():
+                return ""
+            path = Path(value)
+            if path.is_absolute():
+                try:
+                    path = path.resolve().relative_to(self.workspace_root)
+                except (OSError, ValueError):
+                    return ""
+            if ".." in path.parts:
+                return ""
+            return path.as_posix()
+
+        def event_epoch(value: Any) -> Optional[float]:
+            if not isinstance(value, str) or not value:
+                return None
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                return None
+            return parsed.timestamp()
+
+        results: Dict[str, Dict[str, Any]] = {}
+        for candidate in candidates or []:
+            if not isinstance(candidate, dict):
+                continue
+            node_id = str(candidate.get("node_id") or "").strip()
+            relative = workspace_relative(candidate.get("file"))
+            source_hash = str(candidate.get("source_sha256") or "").lower()
+            line_range = candidate.get("line_range")
+            class_name = str(candidate.get("probable_class") or "").strip()
+            method_name = str(candidate.get("probable_method") or "").strip()
+            if not node_id or not relative:
+                continue
+            symbol_suffix = ".".join(part for part in (class_name, method_name) if part)
+            journal_matches = []
+            for event in edit_events or []:
+                if not isinstance(event, dict):
+                    continue
+                if workspace_relative(event.get("path")) != relative:
+                    continue
+                if str(event.get("after_sha256") or "").lower() != source_hash:
+                    continue
+                timestamp = event_epoch(event.get("timestamp"))
+                if timestamp is None or timestamp < cutoff or timestamp > now_ts:
+                    continue
+                for symbol in event.get("changed_symbols", []) or []:
+                    if not isinstance(symbol, dict):
+                        continue
+                    qualname = str(symbol.get("qualname") or "")
+                    symbol_range = {
+                        "start": symbol.get("start_line"),
+                        "end": symbol.get("end_line"),
+                    }
+                    if (
+                        not symbol_suffix
+                        or not (qualname == symbol_suffix or qualname.endswith("." + symbol_suffix))
+                        or not isinstance(line_range, dict)
+                        or symbol_range["start"] != line_range.get("start")
+                        or symbol_range["end"] != line_range.get("end")
+                    ):
+                        continue
+                    journal_matches.append({
+                        "artifact": ".pecs/continuity/edit_journal.jsonl",
+                        "event_id": str(event.get("event_id") or "") or None,
+                        "file": relative,
+                        "source_sha256": source_hash,
+                        "before_sha256": event.get("before_sha256"),
+                        "after_sha256": event.get("after_sha256"),
+                        "observed_at": str(event.get("timestamp") or ""),
+                        "line_range": symbol_range,
+                        "symbol": qualname,
+                        "age_days": round((now_ts - timestamp) / 86400, 2),
+                        "scope": "candidate_symbol",
+                    })
+            journal_matches.sort(key=lambda item: item["observed_at"], reverse=True)
+
+            file_mtime = None
+            source_path = (self.workspace_root / relative).resolve()
+            try:
+                source_path.relative_to(self.workspace_root)
+                stat = source_path.stat()
+                if source_path.is_file() and source_hash:
+                    current_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+                    if current_hash == source_hash:
+                        age_days = (now_ts - stat.st_mtime) / 86400
+                        file_mtime = {
+                            "artifact": "filesystem_mtime",
+                            "file": relative,
+                            "source_sha256": current_hash,
+                            "file_mtime_ns": int(stat.st_mtime_ns),
+                            "file_modified_at": datetime.fromtimestamp(
+                                stat.st_mtime, timezone.utc
+                            ).isoformat(),
+                            "age_days": round(age_days, 2),
+                            "scope": "file_only",
+                            "attribution": "filesystem_metadata",
+                        }
+            except (OSError, ValueError):
+                file_mtime = None
+
+            if journal_matches:
+                state = "candidate_symbol_edit_supported"
+                records = journal_matches[:max(0, int(limit))]
+            elif file_mtime and 0 <= file_mtime["age_days"] <= max(1, int(lookback_days)):
+                state = "file_level_recent"
+                records = []
+            elif file_mtime:
+                state = "not_recent"
+                records = []
+            else:
+                state = "unknown"
+                records = []
+            results[node_id] = {
+                "state": state,
+                "reason": (
+                    "current hash and exact AST symbol match a recent edit-journal event"
+                    if journal_matches else
+                    "current source file has recent modification metadata; symbol is not identified"
+                    if state == "file_level_recent" else
+                    "no current candidate-bound edit recency evidence is available"
+                ),
+                "lookback_days": max(1, int(lookback_days)),
+                "records": records,
+                "file_mtime": file_mtime,
+            }
+        return results
+
+    def candidate_history_evidence_by_node(self, candidates, query: str,
+                                           limit: int = 25) -> Dict[str, Any]:
+        evidence = candidate_history_evidence_by_node(
+            self.conversation_history_index, candidates, query, limit)
+        if not self.conversation_history_index_present:
+            for item in evidence.values():
+                item["state"] = "unavailable"
+                item["reason"] = "conversation history index is missing"
+        return evidence
+
     def engineering_continuity_lookup(
         self,
         issue_query: str = "",
@@ -1138,7 +1544,7 @@ class PECSProQueryAdapter:
 
             base_strength = float(item.get("continuity_strength", 0.55) or 0.55)
             locality_stability = float(item.get("locality_stability", 0.55) or 0.55)
-            accepted_followup = bool(item.get("accepted_followup", False))
+            accepted_followup = item.get("accepted_followup") is True
             repeat_success = int(item.get("repeat_success_count", 0) or 0)
             rollback_count = int(item.get("rollback_count", 0) or 0)
             abandoned_count = int(item.get("abandoned_count", 0) or 0)
@@ -1186,14 +1592,23 @@ class PECSProQueryAdapter:
                 str(item.get("runtime_authority_candidate", accepted_locality) or accepted_locality)
             )
 
-            runtime_effect_confirmed_raw = item.get("runtime_effect_confirmed", None)
+            runtime_effect_confirmed_raw = item.get("runtime_effect_confirmed")
             runtime_effect_confirmed = (
-                bool(runtime_effect_confirmed_raw)
-                if runtime_effect_confirmed_raw is not None
+                runtime_effect_confirmed_raw
+                if isinstance(runtime_effect_confirmed_raw, bool)
                 else None
             )
+            invalid_boolean_fields = sorted(
+                key
+                for key in ("runtime_effect_confirmed", "accepted_followup", "unresolved_persistence", "runtime_ambiguity")
+                if item.get(key) is not None and not isinstance(item.get(key), bool)
+            )
+            runtime_claim_reported = (
+                runtime_effect_confirmed_raw is not None
+                or item.get("runtime_effect_confirmed_source") == "source_reported"
+            )
 
-            unresolved_persistence = bool(item.get("unresolved_persistence", False))
+            unresolved_persistence = item.get("unresolved_persistence") is True
             duplicate_shadow_suspicion = float(
                 item.get("duplicate_shadow_suspicion", 0.0) or 0.0
             )
@@ -1204,11 +1619,17 @@ class PECSProQueryAdapter:
                 item.get("topology_mismatch_suspicion", 0.0) or 0.0
             )
             ownership_ambiguity = float(item.get("ownership_ambiguity", 0.0) or 0.0)
-            locality_authority_confidence = float(
+            reported_locality_authority_confidence = float(
                 item.get("locality_authority_confidence", confidence) or confidence
             )
-            survivability_confidence = float(
+            reported_survivability_confidence = float(
                 item.get("continuity_survivability_confidence", confidence) or confidence
+            )
+            locality_authority_confidence = (
+                0.0 if runtime_claim_reported else reported_locality_authority_confidence
+            )
+            survivability_confidence = (
+                0.0 if runtime_claim_reported else reported_survivability_confidence
             )
 
             authority_scores[accepted_locality] = max(
@@ -1232,17 +1653,6 @@ class PECSProQueryAdapter:
                 max(0.0, min(1.0, topology_mismatch_suspicion)),
             )
 
-            if runtime_effect_confirmed:
-                runtime_confirmed_scores[accepted_locality] = max(
-                    runtime_confirmed_scores.get(accepted_locality, 0.0),
-                    1.0,
-                )
-                if runtime_authority_candidate:
-                    runtime_confirmed_scores[runtime_authority_candidate] = max(
-                        runtime_confirmed_scores.get(runtime_authority_candidate, 0.0),
-                        1.0,
-                    )
-
             normalized_chains.append(
                 {
                     "issue": issue,
@@ -1250,6 +1660,26 @@ class PECSProQueryAdapter:
                     "attempted_locality": attempted_locality,
                     "runtime_authority_candidate": runtime_authority_candidate,
                     "runtime_effect_confirmed": runtime_effect_confirmed,
+                    "runtime_effect_confirmed_source": (
+                        item.get("runtime_effect_confirmed_source")
+                        or ("source_reported" if runtime_effect_confirmed_raw is not None else None)
+                    ),
+                    "runtime_confirmation_state": (
+                        "source_reported"
+                        if isinstance(runtime_effect_confirmed_raw, bool)
+                        else "invalid"
+                        if runtime_effect_confirmed_raw is not None
+                        else "unknown"
+                    ),
+                    "invalid_boolean_fields": invalid_boolean_fields,
+                    "validation_outcome_source": item.get("validation_outcome_source", "source_reported"),
+                    "independent_verification": item.get("independent_verification", "not_established"),
+                    "source_reported_locality_authority_confidence": round(
+                        max(0.0, min(1.0, reported_locality_authority_confidence)), 3
+                    ),
+                    "source_reported_continuity_survivability_confidence": round(
+                        max(0.0, min(1.0, reported_survivability_confidence)), 3
+                    ),
                     "unresolved_persistence": unresolved_persistence,
                     "rejected_locality": rejected_locality,
                     "continuity_confidence": round(confidence, 3),
@@ -1277,7 +1707,7 @@ class PECSProQueryAdapter:
                         item.get("stable_engineering_owner", accepted_locality) or ""
                     ),
                     "unresolved_locality": unresolved,
-                    "runtime_ambiguity": bool(item.get("runtime_ambiguity", False)),
+                    "runtime_ambiguity": item.get("runtime_ambiguity") is True,
                     "continuity_outcome": str(
                         item.get("continuity_outcome", "accepted") or "accepted"
                     ),
@@ -1295,6 +1725,7 @@ class PECSProQueryAdapter:
         dead_execution_path_suspicion = 0.0
         topology_mismatch_suspicion = 0.0
         runtime_confirmed_locality = False
+        runtime_confirmation_claim_state = "unknown"
 
         if bounded_chains:
             locality_authority_confidence = sum(
@@ -1319,10 +1750,11 @@ class PECSProQueryAdapter:
                 float(chain.get("topology_mismatch_suspicion", 0.0) or 0.0)
                 for chain in bounded_chains
             )
-            runtime_confirmed_locality = any(
-                chain.get("runtime_effect_confirmed", None) is True
+            if any(
+                chain.get("runtime_confirmation_state") == "source_reported"
                 for chain in bounded_chains
-            )
+            ):
+                runtime_confirmation_claim_state = "source_reported"
 
         return {
             "schema": "pecs.engineering_continuity_projection.v1",
@@ -1336,6 +1768,7 @@ class PECSProQueryAdapter:
             "dead_execution_path_scores": dead_execution_path_scores,
             "topology_mismatch_scores": topology_mismatch_scores,
             "runtime_confirmed_locality": runtime_confirmed_locality,
+            "runtime_confirmation_claim_state": runtime_confirmation_claim_state,
             "locality_authority_confidence": round(locality_authority_confidence, 3),
             "continuity_survivability_confidence": round(
                 continuity_survivability_confidence, 3

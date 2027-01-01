@@ -1,14 +1,53 @@
 # PECS Architecture Baseline
 
 > Document version: 1.0.0
-> Scope: describes the implemented PECS-PRO v2 architecture exactly as it exists today.
+> Scope: implementation-level architecture snapshot after the Query Pipeline was wired into `workspace_bridge_cli.py`; consumer-facing contracts take precedence where they govern projection semantics.
 > This document captures the state after the Query Pipeline was wired into `workspace_bridge_cli.py`.
 
 ## 1. Overview
 
 PECS-PRO v2 (Project Execution Continuity System) is a deterministic, topology-first continuity infrastructure for AI-assisted engineering workspaces. It produces a single canonical model of a workspace—the **Workspace Graph**—and derives from it a **Workspace Registry**, an **Evidence Correlation Engine**, and a **Navigation Builder**. The **Query Pipeline** exposes these components through the CLI, returning a deterministic Navigation Graph response for a set of architectural query terms.
 
-No AI, embeddings, or semantic search are used. All evidence is structural: package layout, module files, imports/exports, class/method names, ownership, runtime zones, and graph topology.
+No AI, embeddings, or semantic search are used to construct the Workspace Graph. Its
+topology evidence is structural: package layout, module files, imports/exports,
+class/method names, ownership, runtime zones, and graph topology. In the shared MCP/CLI
+first-projection path, `PECSQueryPipeline` derives candidate order from this indexed
+structural evidence. The validation gate separately checks current source identity and
+adds advisory runtime/history correspondence; these are not candidate-ranking evidence
+or retrievable citations. Conversation history is separately looked up for history
+requests and is not correlated to code candidates in the first projection.
+
+### Governing evidence principle
+
+PECS collects, maps, consolidates, correlates, selects, orders, and projects evidence
+about physical code objects. Its deterministic components may make bounded,
+inspectable judgments about evidence relevance and attribution, current object
+identity and topology, provenance and currency, candidate discovery and ordering,
+historical continuity and contradictions, and bounded projection construction.
+These judgments must remain tied to attributable evidence; a score or ordering is
+not certainty.
+
+PECS projects plausible candidates and supporting evidence. It does not declare a
+candidate the correct edit locality, turn an unverified relationship into a causal
+fact, equate a consumer-reported action with a verified edit, equate user approval
+with functional success, or replace the consuming LLM's engineering reasoning.
+The consumer evaluates the candidates, follows evidence references, determines
+implementation locality, designs changes, and verifies results. The detailed
+first-query contract is in [PECS First-Projection Architecture](PECS_FIRST_PROJECTION_ARCHITECTURE.md).
+
+### Principal effectiveness measures
+
+Assess these measures independently; do not improve acceptance rates by weakening
+validation or fabricating evidence:
+
+1. **Locality coverage:** relevant physical candidates survive discovery and appear
+   in the bounded projection.
+2. **Evidence integrity:** evidence is genuine, attributable, current where required,
+   and not leaked between candidates.
+3. **Context efficiency:** irrelevant source reading, tokens, and tool calls are
+   reduced compared with unaided codebase discovery.
+4. **Consumer effectiveness:** the consuming LLM's locality identification and
+   implementation decisions improve.
 
 ## 2. Components
 

@@ -1,10 +1,10 @@
 # PECS Architectural Projection Specification
 
 > Version: 1.0.0
-> Status: canonical contract for all PECS consumers
+> Status: historical compatibility specification for the PECS-PRO v2 query-pipeline CLI
 > Authority: PECS-PRO v2 Query Pipeline
 
-This document defines the authoritative contract between PECS and its consumers. All future integrations—PECS Lite, Copilot, Continue, Kimi, Command Code, VS Code Extension, and Localhost Viewer—must consume projections through this contract.
+This document records the legacy `pecs query-pipeline` JSON schema and its deterministic token-correlation behavior. It is not the current consumer-facing MCP projection contract and must not be used to interpret `locality_card.v3` results. Current MCP clients should follow `docs/integrations/PECS_MCP.md`: v1 remains the default compatibility response, while clients explicitly request the compact, evidence-backed `locality_card.v3` view. This legacy schema remains available for CLI compatibility.
 
 ## 1. Scope
 

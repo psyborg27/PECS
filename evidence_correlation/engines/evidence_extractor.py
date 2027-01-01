@@ -170,6 +170,13 @@ class EvidenceExtractor:
             node_evidence["continuity_artifact"].add(str(meta["class"]))
         if meta.get("method"):
             node_evidence["continuity_artifact"].add(str(meta["method"]))
+        for symbol in meta.get("symbols", []) or []:
+            if not isinstance(symbol, dict) or not symbol.get("name"):
+                continue
+            if symbol.get("kind") == "class":
+                node_evidence["class_name"].add(symbol["name"])
+            else:
+                node_evidence["function_method_name"].add(symbol["name"])
         if meta.get("runtime_zone"):
             node_evidence["continuity_artifact"].add(
                 str(meta["runtime_zone"])

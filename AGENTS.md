@@ -8,16 +8,26 @@ Before ANY repository reasoning, repository exploration, grep, glob, semantic
 search, implementation planning, code generation, or file modification, the
 agent MUST consult PECS.
 
-Forward the COMPLETE ORIGINAL USER PROMPT unchanged. Do not summarize, rewrite,
-shorten, extract keywords, or build a search query from it.
+First resolve the actual engineering task from the user's request and already
+established context. Construct one concise, neutral, task-specific locality
+question that describes the feature and behavior to locate, including the
+observed and expected behavior and relevant operations when known. Preserve
+distinctive symptom wording that can help match engineering history. Do not
+forward the whole prompt or transcript by default, invent a root cause, or
+guess filenames or symbols. Read referenced attachments before formulating the
+query. The submitted query is a discovery input, not evidence that the user
+said, accepted, or rejected anything; user reactions and workspace roles need
+their own cited source messages. If materially different tasks remain
+plausible, ask the user before consulting.
 
 Execute the canonical PECS query:
 
 ```bash
 pecs consult . \
-    --query "<complete original user prompt>" \
+    --query "<concise task-specific locality question>" \
     --source <consumer> \
-    --profile <profile>
+    --profile <profile> \
+    --response-view locality_card.v3
 ```
 
 Then follow the full procedure defined in:
@@ -420,6 +430,62 @@ The canonical runtime flow is:
 
 ---
 
+## Locality and History Evidence
+
+For code-locality requests, consumers MUST use the PECS consultation result as
+the locality and history authority, then expose its compact cited evidence:
+current file and symbol range, relevant prior attempt/reaction or placement
+constraint, uncertainty, and episode/source pointers for selective drill-down.
+Summarize only material prior outcomes; do not reconstruct episodes from raw
+chat, infer edit identity from timing or topic, or include raw history/patches
+by default. Distinguish user-reported outcomes from independently verified
+results.
+
+When summarizing a cited user report, copy its link state from the `binding=` field on that report. The episode ID opens the chat read. The candidate ID opens the code candidate. Preserve `unbound` or `not_established` and leave the binding unknown if the field is absent.
+
+For MCP locality consultations, request `response_view: "locality_card.v3"`
+when available. Its ordinary text is the compact, user-readable candidate card
+with cited paths/ranges, evidence states, routes, uncertainty, and selective
+drill-down handles. `consumer_summary.v1` remains the default compatibility
+view; v1/v2 JSON views remain available to legacy consumers.
+
+When reporting edits, show the PECS suggested route as a compact Mermaid
+flowchart when supported. Include the source path, symbol, line range, and cited
+callsites. The candidate file/range comes only from its candidate definition row;
+a flowchart edge path/line identifies a caller and must never replace the candidate
+locality. Label static wiring and verified runtime observations explicitly.
+Report the actual edited paths, symbols, and ranges separately so the reader
+can compare the recommendation with the chosen implementation.
+
+For an explicitly selected nested child, follow `workspace_evidence_scope`:
+child-source candidates must be physically inside that child, and parent campaign
+history remains a separate evidence scope unless an exact candidate ID link is
+provided. If the child index is missing, PECS may return advisory current-source
+scan results; child topology and runtime stay unknown. Never substitute parent
+graph candidates. A folder label may support only a tentative role such as
+`possible_beta_or_test_child`, explicitly marked `workspace_path_label_only`; it
+must not be presented as a confirmed user-declared role. When explicit user
+wording names the child and role, preserve a source pointer for that role.
+
+When an assistant response discusses work, a reported outcome, acceptance,
+rejection, correction, or placement concerning a specific PECS candidate, append
+a final standalone marker containing only the exact candidate node ID(s) from
+that projection: `<!-- PECS_OBJECT_IDS: <node-id>[,<node-id>...] -->`.
+Include at most eight IDs, and omit the marker when the response does not identify
+an exact PECS candidate. Do not derive IDs from filenames, symbols, query wording,
+or topic similarity. The transcript importer reads this marker only on assistant
+messages and only as the final nonblank line; it preserves the original message
+and source pointers. A matched marker provides candidate identity attribution, not
+proof that the response changed code or that a later user reaction was caused by
+that work.
+
+For every code-changing task, the final response must also list each changed file,
+the changed class/function or code block, its resulting line range, and a brief
+reason for the change. If no source file changed, say so. These are consumer-reported
+details for daemon correlation; they do not prove that the reported block caused a
+later outcome or that the user accepted the change. Keep the report concise and put
+any exact PECS candidate marker on its own final line.
+
 ## Quick Command Reference
 
 ```bash
@@ -448,3 +514,25 @@ python3 -m unittest discover -s tests -v
 ---
 
 Last updated: 2026-07-22. This file reflects the actual project content at the time of creation.
+
+<!-- PECS INSTRUCTIONS START -->
+For engineering work in this workspace, resolve the actual task and consult PECS with a concise, neutral locality question based on substantiated behavior and feature context. Preserve distinctive symptom terms for history matching; do not guess a file, symbol, or cause. The submitted query is discovery input, not user-reaction evidence. Follow `.pecs/PECS_CONSUMER_PROTOCOL.md` and treat locality results as advisory.
+
+When you materially inspect a projected source file or exact code range, record that access with the `pecs_record_locality_access` PECS tool when available. Include the workspace-relative path, exact range when inspected, and source hash when available. Use `consumer_inspected_range` only for a range you actually read; use an IDE-open signal only when an IDE adapter observed that event. Access records are caller-reported evidence, not proof of runtime execution, causality, or successful behavior. If the tool is unavailable, report the inspected file/range in the normal response and do not claim PECS recorded it.
+
+When a final response materially discusses work on a projected candidate, report the exact affected file and class/function with changed line ranges when known. If the projection supplied exact candidate IDs, append them as a standalone final line using `<!-- PECS_OBJECT_IDS: <exact-id>[,<exact-id>...] -->`. Copy IDs exactly; never infer or invent them. Omit the marker when no exact ID is available. The marker is consumed only from an assistant turn in a complete, source-attributed `pecs.conversation_export.v1` bundle imported with `--import-json`; ordinary single-event summaries do not consume it or bind history to a candidate. Source turn/message selectors must come from the exporter or a supported adapter and be traceable to source pointers. If an adapter derives selectors, it must label them as adapter-derived and retain the source pointer/hash; do not describe them as native IDs. If no usable export and traceable source pointers are available, report ingestion unavailable and keep history linkage unknown. The marker is an explicit association only; it does not establish causality, user acceptance, or independent verification.
+
+Do not copy the complete user prompt or full PECS response into implementation reports. Summarize the query and cite the consultation/projection handle. Identify the candidates selected for inspection and why; state any deviation from PECS candidates and why. Do not invent candidates, paths, ranges, test results, or execution routes.
+
+When PECS supplies a directed route, show a compact Mermaid flowchart derived only from its cited route evidence. Label it as a static route unless runtime observation is explicitly verified. Include the full source path, symbol, and current line range on candidate nodes; include cited callsite path and line on route edges when available. Copy a candidate's file/range only from its candidate definition row; a route-edge path/line identifies a caller and must not replace the candidate locality. If PECS supplies only a textual route summary, transform that route faithfully without adding nodes or edges. If no route is supported, say no grounded flowchart is available.
+
+For MCP locality consultations, request `response_view: "locality_card.v3"` when available. Its ordinary text is the compact, user-readable candidate card with up to three wired candidates, citations, evidence states, route flow, uncertainty and selective drill-down handles. The default `consumer_summary.v1` and v1/v2 JSON views remain available for compatibility. Do not request full diagnostics unless selective evidence drill-down cannot answer the current question.
+
+When summarizing a cited user report, copy its link state from the `binding=` field on that report. The episode ID opens the chat read. The candidate ID opens the code candidate. Preserve `unbound` or `not_established` and leave the binding unknown if the field is absent.
+
+For a nested child workspace, recommend code only from files physically inside that child and keep parent campaign history separately attributed. If a folder label suggests a Beta/test role, mark it tentative as `possible_beta_or_test_child` with basis `workspace_path_label_only`; do not present it as user-confirmed. When user wording explicitly establishes a child role, retain its source pointer.
+
+Keep the PECS suggested route separate from the consumer's actual edits. Report actual edited files and symbols with resulting line ranges when known, and show those changes in a separate compact flowchart only when the edit information supports one. State when there were no edits or when the consumer chose a different location, with a brief reason. Keep candidate coverage bounded and mention omitted candidates or drill-down handles when relevant. Use cited summaries instead of repeating raw chat history or diagnostics.
+
+For all material work, report the exact edited source path and workspace copy, changed class/function or exact changed range, and verified test outcomes. Keep reports concise for small models.
+<!-- PECS INSTRUCTIONS END -->

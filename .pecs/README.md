@@ -141,10 +141,13 @@ PECS: Append Chat Event
 
 ## Continuity Guidance
 
-PECS artifacts are queryable continuity infrastructure only.
-They are NOT editable engineering sourcecode.
+PECS artifacts are continuity infrastructure and are NOT editable engineering
+sourcecode. Do not inspect them directly; use the supported PECS query
+interface.
 
-- Use `.pecs` to derive runtime targets and locality.
+- Use the PECS response as candidate locality evidence.
+- Verify candidate relevance in current source and callers before choosing an
+  edit site.
 - Do not patch `.pecs` files.
 - Do not use `.pecs` paths as edit targets.
 - Runtime workspace modules are the authoritative implementation.

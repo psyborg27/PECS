@@ -29,7 +29,7 @@
       "upgrade_behavior": "replace"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "GitHub Copilot instructions for PECS-first routing",
       "id": "copilot_instructions",
@@ -68,21 +68,31 @@
       "upgrade_behavior": "merge"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "PECS-first routing rule for Continue",
       "id": "pecs_first_routing_rule",
-      "merge_policy": "create_if_missing",
-      "merge_strategy": "create_if_missing",
+      "merge_options": {
+        "key_paths": [
+          "behavior.pre_processing",
+          "behavior.context_narrowing",
+          "behavior.fallback",
+          "documentation.overview",
+          "documentation.precedence"
+        ],
+        "merge_mode": "replace"
+      },
+      "merge_policy": "merge_yaml",
+      "merge_strategy": "merge_yaml",
       "ownership": "pecs_pro",
       "replacement_policy": "manifest_controlled",
       "required": true,
       "source": ".continue/rules/pecs-first-routing.yaml",
       "target": ".continue/rules/pecs-first-routing.yaml",
-      "upgrade_behavior": "preserve_if_present"
+      "upgrade_behavior": "merge"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "PECS context guidance for Continue",
       "id": "pecs_context_rule",
@@ -153,18 +163,32 @@
       "upgrade_behavior": "replace"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.5.0",
       "create_dirs": true,
       "description": "Shared canonical PECS consumer protocol",
       "id": "pecs_consumer_protocol",
-      "merge_policy": "create_if_missing",
-      "merge_strategy": "overwrite",
+      "merge_policy": "replace_marker_block",
+      "merge_strategy": "replace_marker_block",
       "ownership": "pecs_pro",
       "replacement_policy": "manifest_controlled",
       "required": true,
       "source": ".pecs/PECS_CONSUMER_PROTOCOL.md",
       "target": ".pecs/PECS_CONSUMER_PROTOCOL.md",
-      "upgrade_behavior": "replace"
+      "upgrade_behavior": "merge"
+    },
+    {
+      "asset_version": "1.3.0",
+      "create_dirs": true,
+      "description": "Managed workspace agent instructions linking PECS evidence and candidate feedback to the canonical protocol",
+      "id": "agents_instructions",
+      "merge_policy": "replace_marker_block",
+      "merge_strategy": "replace_marker_block",
+      "ownership": "pecs_pro",
+      "replacement_policy": "manifest_controlled",
+      "required": true,
+      "source": "AGENTS.md",
+      "target": "AGENTS.md",
+      "upgrade_behavior": "merge"
     },
     {
       "asset_version": "1.0.0",
@@ -209,7 +233,7 @@
       "upgrade_behavior": "preserve_if_present"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "Minimal Kimi consumer guidance referencing the shared PECS protocol",
       "id": "kimi_instructions",
@@ -224,7 +248,7 @@
       "upgrade_behavior": "preserve_if_present"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "Minimal Command Code consumer guidance referencing the shared PECS protocol",
       "id": "commandcode_instructions",
@@ -267,7 +291,7 @@
       "upgrade_behavior": "replace"
     },
     {
-      "asset_version": "1.0.0",
+      "asset_version": "1.1.0",
       "create_dirs": true,
       "description": "PECS chat history append helper",
       "id": "pecs_tools_append_history_py",
@@ -609,7 +633,9 @@
     ],
     "safe_merge_files": [
       ".github/copilot-instructions.md",
-      ".continue/config.yaml"
+      ".continue/config.yaml",
+      ".pecs/PECS_CONSUMER_PROTOCOL.md",
+      "AGENTS.md"
     ],
     "update_files": [
       ".pecs/README.md",
@@ -621,6 +647,7 @@
   },
   "verification": {
     "required_assets": [
+      "AGENTS.md",
       ".pecs/WORKSPACE_BOOTSTRAP.md",
       ".pecs/README.md",
       ".pecs/PECS_CONSUMER_PROTOCOL.md",
@@ -656,5 +683,5 @@
       ".pecs/config/continuity_bridge.json"
     ]
   },
-  "version": "1.1.0"
+  "version": "1.2.0"
 }

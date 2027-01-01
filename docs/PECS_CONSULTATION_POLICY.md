@@ -48,7 +48,10 @@ C. Mandatory Query + Mandatory Reliance
 1. `PECS Status` must show `queried_pegs: true` for all consumers.
 2. `Relying On PECS` must specify whether the consumer actually trusted PECS evidence for decisions.
 3. `fallback_reason` must be populated if the consumer did not rely on PECS or if PECS evidence was incomplete.
-4. `artifact_writes` must remain 0 for projection consumers.
+4. `artifact_writes` must remain 0 for PECS continuity artifacts. The separate
+   diagnostic consultation log under `.pecs/logs/` is disclosed in the
+   projection's `forensic_diagnostic` field and must not be reported as a
+   continuity artifact write.
 
 ## Recommendation Summary
 - Chosen policy: **B. Mandatory Query + Optional Reliance**

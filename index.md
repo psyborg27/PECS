@@ -17,6 +17,7 @@ This documentation landing page groups the Alpha 1 reference materials by topic.
 - [Evidence Correlation](evidence-correlation.md)
 - [Navigation Builder](navigation-builder.md)
 - [Query Pipeline](query-pipeline.md)
+- [First-Projection Architecture](docs/PECS_FIRST_PROJECTION_ARCHITECTURE.md)
 - [Artifacts](artifacts.md)
 - [Design Principles](design-principles.md)
 

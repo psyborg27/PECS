@@ -1,7 +1,68 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
+
+
+@dataclass
+class EvidenceMatch:
+    """One query-term match against a value in an evidence source."""
+
+    query_term: str
+    normalized_term: str
+    matched_value: str
+    match_kind: str = "normalized_substring"
+    producer_node_id: str = ""
+    producer_source_file: str = ""
+    producer_class_name: str = ""
+    producer_method_name: str = ""
+    producer_relation_edges: List[Dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "query_term": self.query_term,
+            "normalized_term": self.normalized_term,
+            "matched_value": self.matched_value,
+            "match_kind": self.match_kind,
+            "producer_node_id": self.producer_node_id or None,
+            "producer_source_file": self.producer_source_file or None,
+            "producer_class_name": self.producer_class_name or None,
+            "producer_method_name": self.producer_method_name or None,
+            "producer_relation_edges": [
+                dict(edge) for edge in self.producer_relation_edges
+            ],
+        }
+
+
+@dataclass
+class EvidenceContribution:
+    """Correlation evidence attributed to one concrete graph object."""
+
+    node_id: str
+    evidence_source: str
+    source_file: str = ""
+    class_name: str = ""
+    method_name: str = ""
+    correlation_contribution: float = 0.0
+    matches: List[EvidenceMatch] = field(default_factory=list)
+    incident_edges: List[Dict[str, Any]] = field(default_factory=list)
+    selected_path_edge_ids: Optional[List[str]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "evidence_source": self.evidence_source,
+            "source_file": self.source_file,
+            "class_name": self.class_name,
+            "method_name": self.method_name,
+            "correlation_contribution": self.correlation_contribution,
+            "matches": [match.to_dict() for match in self.matches],
+            "incident_edges": [dict(edge) for edge in self.incident_edges],
+            "selected_path_edge_ids": (
+                sorted(self.selected_path_edge_ids)
+                if self.selected_path_edge_ids is not None else None
+            ),
+        }
 
 
 @dataclass
@@ -67,6 +128,9 @@ class EvidenceCluster:
     evidence_breakdown: EvidenceBreakdown = field(
         default_factory=EvidenceBreakdown
     )
+    evidence_contributions: List[EvidenceContribution] = field(default_factory=list)
+    incident_edges_by_node: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    node_correlation_scores: Dict[str, float] = field(default_factory=dict)
     cumulative_correlation_score: float = 0.0
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -84,6 +148,14 @@ class EvidenceCluster:
             "ownership_nodes": sorted(self.ownership_nodes),
             "graph_nodes": sorted(self.graph_nodes),
             "evidence_breakdown": self.evidence_breakdown.to_dict(),
+            "evidence_contributions": [
+                contribution.to_dict() for contribution in self.evidence_contributions
+            ],
+            "incident_edges_by_node": {
+                node_id: [dict(edge) for edge in edges]
+                for node_id, edges in sorted(self.incident_edges_by_node.items())
+            },
+            "node_correlation_scores": dict(sorted(self.node_correlation_scores.items())),
             "cumulative_correlation_score": self.cumulative_correlation_score,
             "metadata": self.metadata,
         }

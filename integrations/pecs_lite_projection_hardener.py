@@ -22,7 +22,9 @@ import os
 from types import MappingProxyType
 from dataclasses import dataclass, asdict
 from enum import Enum
-from typing import Any, Dict, List, Mapping, Tuple, TypedDict
+from typing import Any, Dict, List, Mapping, Optional, Tuple, TypedDict
+
+from integrations.conversation_history import has_unconflicted_accepted_action_followup
 
 
 EMPTY_MAPPING: Mapping[str, object] = MappingProxyType({})
@@ -270,6 +272,7 @@ class ConfidenceScorer:
     BUNDLE_ENTRY_WEIGHT = 0.70
     NEIGHBOR_WEIGHT = 0.50
     ACCEPTED_CONTINUITY_WEIGHT = 0.90
+    HISTORICAL_CONTINUITY_WEIGHT = 0.55
 
     # Proximity penalties (0 = no penalty, 1 = 50% penalty)
     DIRECT_PROXIMITY = 0.0
@@ -294,6 +297,7 @@ class ConfidenceScorer:
             "bundle_entry": cls.BUNDLE_ENTRY_WEIGHT,
             "neighbor": cls.NEIGHBOR_WEIGHT,
             "accepted_continuity": cls.ACCEPTED_CONTINUITY_WEIGHT,
+            "historical_continuity": cls.HISTORICAL_CONTINUITY_WEIGHT,
         }
 
         base = base_scores.get(evidence_type, 0.5)
@@ -443,23 +447,2002 @@ class ProjectionHardener:
         }
         return sanitized
 
-    def generate_operational_guidance(self, projection: Dict[str, Any]) -> str:
-        """Generate natural-language operational guidance for SMALL profiles."""
-        primary_targets = projection.get("primary_targets", [])
-        secondary_targets = projection.get("secondary_targets", [])
+    # Compact status vocabulary.  The card must state every evidence source's
+    # state without spending budget on the long-form phrases.
+    _CARD_STATE = {
+        "available": "available",
+        "unavailable": "unavailable",
+        "none_observed": "none observed",
+        "not_reported": "not reported",
+        "unknown": "unknown",
+        "not_established": "not established",
+        "supported": "supported",
+    }
 
-        guidance = ""
-        if primary_targets:
-            guidance += (
-                f"Accepted engineering continuity suggests: {primary_targets[0]}\n"
-                "is the likely active locality for the current issue.\n"
+    @staticmethod
+    def _has_current_source_support(target: Dict[str, Any]) -> bool:
+        file_path = str(target.get("file") or target.get("probable_file") or "")
+        node_id = str(target.get("node_id") or "")
+        line_range = target.get("line_range")
+        if (
+            target.get("integrity") != "pass"
+            or not file_path
+            or not node_id
+            or not isinstance(line_range, dict)
+            or not isinstance(line_range.get("start"), int)
+            or isinstance(line_range.get("start"), bool)
+            or not isinstance(line_range.get("end"), int)
+            or isinstance(line_range.get("end"), bool)
+            or line_range["start"] < 1
+            or line_range["end"] < line_range["start"]
+        ):
+            return False
+
+        checks = target.get("validation_checks")
+        if not isinstance(checks, dict) or any(
+            checks.get(name) != "pass"
+            for name in (
+                "code_file_correspondence",
+                "symbol_correspondence",
+                "topology_correspondence",
             )
-        if secondary_targets:
-            guidance += (
-                f"Secondary candidates include: {', '.join(secondary_targets)}.\n"
+        ):
+            return False
+
+        evidence = target.get("candidate_bound_evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        contradictions = evidence.get("contradictions")
+        contradictions = contradictions if isinstance(contradictions, dict) else {}
+        observed = contradictions.get("observed") or []
+        if any(
+            isinstance(item, dict)
+            and str(item.get("kind") or "").startswith("source_identity")
+            for item in observed
+        ):
+            return False
+
+        provenance = evidence.get("source_provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
+        source_objects = provenance.get("source_objects")
+        source_objects = source_objects if isinstance(source_objects, dict) else {}
+        record = source_objects.get(node_id)
+        if not isinstance(record, dict):
+            return False
+
+        current_hash = str(record.get("current_source_sha256") or "")
+        indexed_hash = str(record.get("indexed_source_sha256") or "")
+        target_hashes = {
+            str(target.get(key) or "")
+            for key in ("source_sha256", "projection_source_sha256")
+            if target.get(key)
+        }
+        valid_hash = (
+            len(current_hash) == 64
+            and all(character in "0123456789abcdefABCDEF" for character in current_hash)
+        )
+        if (
+            record.get("state") != "available"
+            or record.get("node_id") != node_id
+            or record.get("source_file") != file_path
+            or record.get("source_currentness") != "matches_indexed_source"
+            or not valid_hash
+            or not current_hash
+            or current_hash != indexed_hash
+            or not target_hashes
+            or any(value != current_hash for value in target_hashes)
+        ):
+            return False
+
+        source_range = record.get("source_range")
+        if source_range is not None and source_range != line_range:
+            return False
+
+        pointer = target.get("source_pointer")
+        if isinstance(pointer, dict) and (
+            pointer.get("file") != file_path
+            or pointer.get("line_range") != line_range
+            or pointer.get("source_sha256") != current_hash
+            or pointer.get("node_id") != node_id
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def render_locality_card(projection: Dict[str, Any],
+                             max_candidates: Optional[int] = None) -> str:
+        """Render a bounded locality card; detailed evidence remains drillable.
+
+        Every projected candidate is rendered by default.  Candidate identity is
+        never silently dropped to hit a size target; the explicit
+        `max_candidates` override exists only for callers that ask for a head
+        slice, and it announces the remainder. Multi-copy source-only cards keep
+        physical paths and source IDs distinct while sharing common symbol data.
+
+        The full evidence record stays in the structured projection; the card
+        never inlines artifact blobs.
+        """
+
+        def state(value: Any) -> str:
+            text = str(value or "unknown")
+            return ProjectionHardener._CARD_STATE.get(text, text.replace("_", " "))
+
+        def citations() -> str:
+            provenance = projection.get("projection_provenance") or {}
+            names = [
+                str(name).rsplit("/", 1)[-1]
+                for name in sorted(provenance)
+            ]
+            if not names:
+                names = [
+                str(item).rsplit("/", 1)[-1]
+                    for item in (
+                        projection.get("continuity_supporting_artifacts") or []
+                    )
+                ]
+            return ", ".join(names) or "n/a"
+
+        def candidate_path_scope(path: str) -> Optional[str]:
+            normalized = str(path or "").replace("\\", "/").casefold()
+            segments = [segment.strip() for segment in normalized.split("/") if segment.strip()]
+            beta_path = any(re.match(r"beta\s*2(?:\b|$)", segment) for segment in segments)
+            backup_path = any("backup" in segment for segment in segments)
+            if beta_path:
+                label = "possible Beta 2 branch/test copy; role/version unverified"
+                if backup_path:
+                    label += "; backup path"
+                return label
+            if backup_path:
+                return "backup-path copy; role unverified"
+            return None
+
+        def history_qualifier(target: Dict[str, Any]) -> Optional[str]:
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            history = evidence.get("historical_evidence")
+            history = history if isinstance(history, dict) else {}
+            bits: List[str] = []
+            history_citations: List[str] = []
+
+            def citation_label(pointer: Any) -> Optional[str]:
+                if not isinstance(pointer, dict):
+                    return None
+                parts = [
+                    f"thread {pointer['thread_id']}" if pointer.get("thread_id") else "",
+                    f"turn {pointer['turn_id']}" if pointer.get("turn_id") else "",
+                    f"role {pointer['role']}" if pointer.get("role") else "",
+                    f"message {pointer['message_id']}" if pointer.get("message_id") else "",
+                    f"event {pointer['event_id']}" if pointer.get("event_id") else "",
+                ]
+                label = ", ".join(part for part in parts if part)
+                artifact = str(pointer.get("artifact") or "")
+                return label or artifact or None
+
+            def reported_outcome(value: Any) -> str:
+                normalized = str(value or "").replace("_", " ").strip()
+                for prefix in ("history=", "user reported ", "observed "):
+                    if normalized.startswith(prefix):
+                        normalized = normalized.removeprefix(prefix).strip()
+                if normalized.startswith("observed "):
+                    normalized = normalized.removeprefix("observed ").strip()
+                if normalized in {"observed", "unknown", "none", "not established"}:
+                    return ""
+                return f"user reported {normalized}" if normalized else ""
+
+            inferred = history.get("inferred_episode_associations") or []
+            if not isinstance(inferred, list):
+                inferred = []
+            exact_followups = [
+                item for item in inferred
+                if isinstance(item, dict)
+                and item.get("association_type") == "temporal_edit_followup_same_subject"
+                and item.get("identity") == "exact_candidate_path_symbol_and_current_source_revision"
+            ]
+            if exact_followups:
+                followup = exact_followups[0]
+                outcome = str(followup.get("reported_outcome") or "").replace("_", " ")
+                for prefix in ("user reported ", "user stated "):
+                    if outcome.startswith(prefix):
+                        outcome = outcome.removeprefix(prefix)
+                if outcome:
+                    bits.append(
+                        f"exact candidate edit followed by user-reported {outcome}; "
+                        "same-subject temporal association only"
+                    )
+                edit_id = str(followup.get("edit_event_id") or "")
+                episode_id = str(followup.get("episode_id") or "")
+                if edit_id:
+                    history_citations.append(f"edit {edit_id}")
+                if episode_id:
+                    history_citations.append(f"episode {episode_id}")
+                pointer_label = citation_label(followup.get("edit_source_pointer"))
+                if pointer_label:
+                    history_citations.append(pointer_label)
+                for pointer in (followup.get("source_pointers") or [])[:1]:
+                    pointer_label = citation_label(pointer)
+                    if pointer_label:
+                        history_citations.append(pointer_label)
+            elif inferred:
+                language_links = [
+                    item for item in inferred
+                    if isinstance(item, dict)
+                    and item.get("association_type") in {
+                        "inferred_language_match", "reported_code_reference"
+                    }
+                ]
+                if language_links:
+                    bits.append(
+                        f"{len(language_links)} related chat episode(s); "
+                        "outcome episode-level and unattributed"
+                    )
+                    episode_id = str(language_links[0].get("episode_id") or "")
+                    if episode_id:
+                        history_citations.append(f"episode {episode_id}")
+                    for pointer in (language_links[0].get("source_pointers") or [])[:1]:
+                        pointer_label = citation_label(pointer)
+                        if pointer_label:
+                            history_citations.append(pointer_label)
+
+            history_records = [
+                record for record in (history.get("records") or [])[:2]
+                if isinstance(record, dict)
+            ]
+            unclassified_records = 0
+            user_records = 0
+            for record in history_records:
+                outcome = record.get("source_reported_outcome")
+                if outcome:
+                    bits.append(reported_outcome(outcome))
+                else:
+                    unclassified_records += 1
+                if str(record.get("role") or "").casefold() == "user":
+                    user_records += 1
+                pointer_label = citation_label(record.get("source_pointer"))
+                if pointer_label:
+                    history_citations.append(pointer_label)
+            for episode in (history.get("episodes") or [])[:1]:
+                if not isinstance(episode, dict):
+                    continue
+                assessment = episode.get("causality_assessment")
+                assessment = assessment if isinstance(assessment, dict) else {}
+                attribution = episode.get("reaction_attribution")
+                attribution = attribution if isinstance(attribution, dict) else {}
+                episode_pointers = episode.get("source_pointers")
+                episode_pointers = episode_pointers if isinstance(episode_pointers, list) else []
+                pointer_roles = {
+                    str(pointer.get("role") or "")
+                    for pointer in episode_pointers
+                    if isinstance(pointer, dict) and pointer.get("role")
+                }
+                if pointer_roles:
+                    has_user_pointer = "user" in pointer_roles
+                else:
+                    events = episode.get("events")
+                    events = events if isinstance(events, list) else []
+                    has_user_pointer = any(
+                        isinstance(event, dict) and event.get("role") == "user"
+                        for event in events
+                    )
+                state_value = str(assessment.get("state") or "")
+                user_reported_state = state_value.startswith("user_reported_")
+                if attribution.get("state") == "embedded_material_unattributed":
+                    user_pointer = episode.get("user_source_pointer")
+                    user_pointer = user_pointer if isinstance(user_pointer, dict) else {}
+                    message_id = user_pointer.get("message_id") or "source message"
+                    bits.append(
+                        f"embedded report at {message_id} is cited but not classified as user feedback"
+                    )
+                elif user_reported_state and not has_user_pointer:
+                    bits.append("reaction attribution unresolved; no cited user-role source")
+                elif state_value.startswith(("history=", "user_reported_", "observed_")):
+                    bits.append(reported_outcome(state_value))
+                episode_id = str(episode.get("episode_id") or "")
+                if episode_id:
+                    history_citations.append(f"episode {episode_id}")
+                for pointer in episode_pointers[:1]:
+                    pointer_label = citation_label(pointer)
+                    if pointer_label:
+                        history_citations.append(pointer_label)
+            if unclassified_records and bits:
+                bits.append(f"{unclassified_records} additional unclassified message(s)")
+            if not bits and (history_records or history.get("episodes")):
+                if user_records:
+                    bits.append(
+                        f"{user_records} user message(s) explicitly candidate-linked; "
+                        "outcome unclassified"
+                    )
+                else:
+                    bits.append("source messages explicitly candidate-linked; outcome unclassified")
+            if not bits:
+                return None
+            unique = ", ".join(dict.fromkeys(bit for bit in bits if bit))
+            # These are user/source-reported reactions only.  Independent
+            # verification and causality stay explicitly unproven; proximity in a
+            # transcript never upgrades them.
+            citation_text = "; citation: " + ", ".join(
+                dict.fromkeys(history_citations[:2])
+            ) if history_citations else ""
+            return (
+                f"History: {unique}; outcome unverified; causality unproven"
+                f"{citation_text}."
             )
-        guidance += "Confidence: High."
-        return guidance
+
+        def relevance_reason(target: Dict[str, Any]) -> str:
+            """Short, evidence-based reason the candidate matched the query.
+
+            Built only from reported evidence: the matched query terms and the
+            evidence sources that contributed.  No topic or semantic guess.
+            """
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            terms = [
+                str(term) for term in (evidence.get("matched_query_terms") or [])
+                if str(term).strip()
+            ]
+            if terms:
+                return "matched " + ", ".join(dict.fromkeys(terms))[:60]
+            sources: List[str] = []
+            for cluster in evidence.get("clusters") or []:
+                if not isinstance(cluster, dict):
+                    continue
+                for contribution in cluster.get("contributions") or []:
+                    source = (
+                        contribution.get("evidence_source")
+                        if isinstance(contribution, dict) else None
+                    )
+                    if source:
+                        sources.append(str(source))
+            unique = list(dict.fromkeys(sources))[:3]
+            return ("via " + ", ".join(unique)) if unique else "no query-term match"
+
+        def evidence_inventory(target: Dict[str, Any]) -> str:
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            coverage = evidence.get("evidence_coverage")
+            coverage = coverage if isinstance(coverage, dict) else {}
+            history = evidence.get("historical_evidence")
+            history = history if isinstance(history, dict) else {}
+            score = target.get("evidence_score")
+            score = score if isinstance(score, dict) else {}
+            score_sources = score.get("sources")
+            score_sources = score_sources if isinstance(score_sources, dict) else {}
+
+            def source_state(
+                name: str, primary: Any = None, fallback: str = "unknown"
+            ) -> str:
+                primary = primary if isinstance(primary, dict) else {}
+                source = score_sources.get(name)
+                source = source if isinstance(source, dict) else {}
+                return state(primary.get("state") or source.get("state") or fallback)
+
+            physical_fallback = (
+                "available"
+                if target.get("integrity") == "pass"
+                and (target.get("source_pointer") or target.get("file"))
+                else "unknown"
+            )
+            return "; ".join((
+                "physical identity: " + source_state(
+                    "physical_identity",
+                    coverage.get("physical_identity"),
+                    physical_fallback,
+                ),
+                "static topology: " + source_state(
+                    "static_topology", coverage.get("static_topology")
+                ),
+                "runtime observation: " + source_state(
+                    "runtime_observation", coverage.get("runtime_observation")
+                ),
+                "engineering history: " + source_state(
+                    "engineering_history", history
+                ),
+                "independently verified outcome: " + source_state(
+                    "independent_outcome"
+                ),
+            ))
+
+        def compact_candidate_lanes(target: Dict[str, Any]) -> str:
+            """Keep each evidence lane visible without repeating long labels."""
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            coverage = evidence.get("evidence_coverage")
+            coverage = coverage if isinstance(coverage, dict) else {}
+            history = evidence.get("historical_evidence")
+            history = history if isinstance(history, dict) else {}
+            score = target.get("evidence_score")
+            score = score if isinstance(score, dict) else {}
+            sources = score.get("sources")
+            sources = sources if isinstance(sources, dict) else {}
+
+            def lane_state(name: str, fallback: str = "unknown") -> str:
+                lane = sources.get(name)
+                lane = lane if isinstance(lane, dict) else {}
+                return state(lane.get("state") or fallback)
+
+            physical = coverage.get("physical_identity")
+            physical = physical if isinstance(physical, dict) else {}
+            topology = sources.get("static_topology")
+            topology = topology if isinstance(topology, dict) else {}
+            topology_citations = topology.get("citations")
+            topology_citations = topology_citations if isinstance(topology_citations, list) else []
+            topology_ref = next((
+                str(item.get("artifact") or item.get("cluster_id") or "")
+                for item in topology_citations
+                if isinstance(item, dict)
+                and (item.get("artifact") or item.get("cluster_id"))
+            ), "")
+            topology_label = (
+                topology_ref.replace("\\", "/").rsplit("/", 1)[-1] if topology_ref
+                else lane_state("static_topology", str(topology.get("state") or "unknown"))
+            )
+
+            access_lane = sources.get("recent_locality_access")
+            access_lane = access_lane if isinstance(access_lane, dict) else {}
+            access_state = state(access_lane.get("state") or "unknown")
+            access_citations = access_lane.get("citations")
+            access_citations = access_citations if isinstance(access_citations, list) else []
+            if (access_state == "supported" and access_citations
+                    and isinstance(access_citations[0], dict)):
+                access_scope = str(access_citations[0].get("signal") or "range")
+                access_label = f"{access_scope} access"
+            elif int(access_lane.get("file_level_only_count") or 0) > 0:
+                access_label = "file-only access"
+            else:
+                access_label = access_state
+
+            edit_lane = sources.get("recent_edit")
+            edit_lane = edit_lane if isinstance(edit_lane, dict) else {}
+            edit_citations = edit_lane.get("citations")
+            edit_citations = edit_citations if isinstance(edit_citations, list) else []
+            edit_label = state(edit_lane.get("state") or "unknown")
+            if edit_label == "supported" and edit_citations:
+                citation = edit_citations[0]
+                if isinstance(citation, dict):
+                    if citation.get("artifact") == "filesystem_mtime":
+                        age = citation.get("age_days")
+                        age_text = f" {age:g}d" if isinstance(age, (int, float)) else ""
+                        edit_label = f"mtime{age_text} file-only"
+                    elif citation.get("event_id"):
+                        age = citation.get("age_days")
+                        age_text = f" {age:g}d" if isinstance(age, (int, float)) else ""
+                        baseline_text = (
+                            " (baseline unavailable)"
+                            if not citation.get("before_sha256") else ""
+                        )
+                        edit_label = (
+                            f"symbol event {str(citation['event_id'])[:8]}"
+                            f"{age_text}{baseline_text}"
+                        )
+                    else:
+                        edit_label = str(citation.get("scope") or "recent edit")
+
+            outcome = sources.get("independent_outcome")
+            outcome = outcome if isinstance(outcome, dict) else {}
+            outcome_label = state(outcome.get("state") or "not_established")
+            if outcome_label in {"not established", "not_established"}:
+                outcome_label = "unverified"
+
+            pointer = target.get("source_pointer")
+            physical_fallback = (
+                "supported"
+                if target.get("integrity") == "pass"
+                and (isinstance(pointer, dict) or target.get("file"))
+                else "unknown"
+            )
+            physical_state = state(
+                physical.get("state")
+                or lane_state("physical_identity", physical_fallback)
+            )
+            runtime_state = lane_state("runtime_observation")
+            history_state = state(history.get("state") or lane_state("engineering_history"))
+            return "; ".join((
+                f"physical {physical_state}",
+                f"topology {topology_label}",
+                f"runtime {runtime_state}",
+                f"access {access_label}",
+                f"edit {edit_label}",
+                f"history {history_state}",
+                f"outcome {outcome_label}",
+            ))
+
+        def candidate_label(target: Dict[str, Any]) -> str:
+            class_name = str(target.get("probable_class") or "")
+            method_name = str(
+                target.get("probable_method")
+                or target.get("resolved_symbol")
+                or ""
+            )
+            if not class_name and target.get("node_type") in {"method", "function"}:
+                identity = str(target.get("node_id") or "")
+                encoded_identity = identity.partition(":")[2]
+                parts = encoded_identity.split(".")
+                if (
+                    len(parts) >= 2
+                    and method_name
+                    and parts[-1] == method_name
+                ):
+                    class_name = parts[-2]
+            if class_name and method_name:
+                return f"{class_name}.{method_name}"
+            return (
+                method_name
+                or class_name
+                or str(target.get("file") or "unresolved")
+            )
+
+        assessment = projection.get("locality_assessment")
+        assessment = assessment if isinstance(assessment, dict) else {}
+        insufficient_locality = assessment.get("state") == "insufficient_locality"
+
+        canonical_query = projection.get("canonical_query")
+        canonical_query = canonical_query if isinstance(canonical_query, dict) else {}
+        query_value = str(
+            canonical_query.get("issue") or canonical_query.get("query") or ""
+        )
+        from pecs_query.query_parser import (
+            QueryParser, query_requests_callable_locality, query_term_roles,
+        )
+        query_roles = query_term_roles(QueryParser.parse(query_value).terms)
+        query_concepts = set(query_roles["concepts"])
+        query_actions = set(query_roles["actions"])
+        from pecs_query.evidence_contract import explicit_symbols
+        explicit_query_symbols = {
+            str(value).casefold() for value in explicit_symbols(query_value)
+        }
+        query_requires_callable = query_requests_callable_locality(query_value)
+
+        def has_navigable_symbol(target: Dict[str, Any]) -> bool:
+            """Keep file-only and explicitly integrity-failed entries out of cards."""
+            pointer = target.get("source_pointer")
+            pointer = pointer if isinstance(pointer, dict) else {}
+            file_path = str(
+                pointer.get("file") or target.get("file")
+                or target.get("probable_file") or ""
+            )
+            line_range = target.get("line_range")
+            if not isinstance(line_range, dict):
+                line_range = pointer.get("line_range")
+            line_range = line_range if isinstance(line_range, dict) else {}
+            start, end = line_range.get("start"), line_range.get("end")
+            if (
+                target.get("integrity") == "fail"
+                or not file_path
+                or not isinstance(start, int) or isinstance(start, bool)
+                or not isinstance(end, int) or isinstance(end, bool)
+                or start < 1 or end < start
+            ):
+                return False
+            class_name = str(target.get("probable_class") or target.get("class_name") or "")
+            method_name = str(
+                target.get("probable_method") or target.get("method_name")
+                or target.get("resolved_symbol") or ""
+            )
+            symbol_name = str(target.get("symbol_name") or "")
+            node_type = str(target.get("node_type") or "").casefold()
+            callable_name = str(
+                target.get("probable_method") or target.get("method_name") or ""
+            )
+            if query_requires_callable and not (
+                callable_name or node_type in {"method", "function"}
+            ):
+                return False
+            if not (class_name or method_name or symbol_name):
+                return False
+            if node_type == "file" and not (class_name or method_name):
+                return False
+            if not (class_name or method_name) and symbol_name:
+                if Path(symbol_name).name.casefold() in {
+                    Path(file_path).name.casefold(),
+                    Path(file_path).stem.casefold(),
+                }:
+                    return False
+            return True
+
+        def is_test_evidence(target: Dict[str, Any]) -> bool:
+            path = str(target.get("file") or target.get("probable_file") or "")
+            parts = [part.casefold() for part in path.replace("\\", "/").split("/") if part]
+            file_name = parts[-1] if parts else ""
+            return (
+                any(part in {"test", "tests", "testing"} or part.startswith("test_")
+                    for part in parts[:-1])
+                or file_name.startswith("test_")
+                or file_name.endswith(("_test.py", "_tests.py"))
+            )
+
+        def score_order(target: Dict[str, Any]) -> tuple:
+            # Query fit controls display order; evidence_score stays an
+            # independent, source-backed quantity and history never changes it.
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            matched = set()
+            for field in (
+                "matched_query_terms", "matched_query_concepts",
+                "matched_identifier_terms", "matched_file_terms",
+                "matched_class_terms", "matched_function_terms",
+            ):
+                values = evidence.get(field) or target.get(field) or []
+                if isinstance(values, list):
+                    matched.update(str(value).casefold() for value in values if value)
+            matched_concepts = len(query_concepts.intersection(matched))
+            exact_values = set(
+                str(value).casefold()
+                for value in target.get("exact_symbol_matches") or []
+            )
+            if target.get("exact_symbol_match") or target.get("match_basis") in {
+                "exact_symbol", "exact_whole_identifier", "explicit_symbol"
+            }:
+                exact_values.add(str(target.get("symbol_name") or "").casefold())
+            exact_symbol = bool(exact_values.intersection(explicit_query_symbols))
+
+            # An action match is useful only when the daemon recorded an exact
+            # candidate edit and the same-subject user follow-up reported
+            # acceptance. A rejection/regression remains visible as history,
+            # but cannot make an action recommendation look successful.
+            history = evidence.get("historical_evidence")
+            history = history if isinstance(history, dict) else {}
+            associations = history.get("inferred_episode_associations") or []
+            associations = associations if isinstance(associations, list) else []
+            action_support = int(
+                has_unconflicted_accepted_action_followup(associations, query_actions)
+            )
+            score = target.get("evidence_score")
+            score = score if isinstance(score, dict) else {}
+            value = score.get("value")
+            path = str(target.get("file") or target.get("probable_file") or "")
+            is_test = is_test_evidence(target)
+            is_backup = any(
+                "backup" in segment.casefold()
+                for segment in path.replace("\\", "/").split("/")
+            )
+            tie_break = (int(is_backup), str(target.get("node_id") or target.get("candidate_id") or ""))
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return (int(is_test), -int(exact_symbol), -matched_concepts, -action_support, -float(value), *tie_break)
+            return (int(is_test), -int(exact_symbol), -matched_concepts, -action_support, float("inf"), *tie_break)
+
+        runtime_targets = [
+            item for item in (projection.get("runtime_targets") or [])
+            if isinstance(item, dict)
+        ]
+        visible_runtime_targets = [
+            target for target in runtime_targets
+            if has_navigable_symbol(target)
+            and (
+                not insufficient_locality
+                or ProjectionHardener._has_current_source_support(target)
+            )
+        ]
+        withheld_runtime_targets = [
+            target for target in runtime_targets
+            if target not in visible_runtime_targets
+        ]
+        raw_advisory_localities = [
+            item for item in (projection.get("advisory_localities") or [])
+            if isinstance(item, dict)
+        ]
+        visible_advisory_localities = [
+            item for item in raw_advisory_localities if has_navigable_symbol(item)
+        ]
+        withheld_target_count = (
+            len(withheld_runtime_targets)
+            + len(raw_advisory_localities) - len(visible_advisory_localities)
+        )
+        targets = [
+            {
+                **target,
+                "_advisory_only": insufficient_locality,
+                "_advisory_reason": (
+                    "ADVISORY"
+                    if insufficient_locality else ""
+                ),
+            }
+            for target in visible_runtime_targets
+        ]
+        targets.extend(
+            {
+                **target,
+                "_advisory_only": True,
+                "_advisory_reason": "ADVISORY; not a certified edit target",
+            }
+            for target in visible_advisory_localities
+        )
+        targets.sort(key=score_order)
+        behavioral_targets = [target for target in targets if is_test_evidence(target)]
+        targets = [target for target in targets if not is_test_evidence(target)]
+        limit = min(5, len(targets)) if max_candidates is None else max(0, max_candidates)
+        lines: List[str] = []
+        def query_label() -> str:
+            value = str(
+                canonical_query.get("issue") or canonical_query.get("query") or ""
+            )
+            sections = canonical_query.get("sections")
+            sections = sections if isinstance(sections, dict) else {}
+            request_items = sections.get("request")
+            if isinstance(request_items, list) and request_items:
+                value = "\n".join(str(item) for item in request_items)
+            elif isinstance(value, str) and value:
+                # The ordinary projection keeps the canonical input intact.
+                # Render only its explicit user-request section when present,
+                # so attachment metadata does not become the human-readable
+                # query label.
+                from pecs_query.query_parser import QueryParser
+                request_items = QueryParser.parse(value).sections.get("request")
+                if request_items:
+                    value = "\n".join(request_items)
+            value = " ".join(value.split())
+            if len(value) > 72:
+                value = value[:69].rstrip() + "..."
+            return value
+
+        query_text = query_label()
+        if query_text:
+            lines.append(f"Query: {query_text}")
+        all_source_candidates = [
+            item for item in (projection.get("source_candidates") or [])
+            if isinstance(item, dict) and has_navigable_symbol(item)
+        ]
+        behavioral_source_candidates = [
+            item for item in all_source_candidates if is_test_evidence(item)
+        ]
+        source_candidates = [
+            item for item in all_source_candidates if not is_test_evidence(item)
+        ]
+        withheld_source_candidate_count = len(
+            [item for item in (projection.get("source_candidates") or []) if isinstance(item, dict)]
+        ) - len(all_source_candidates)
+
+        def physical_key(target: Dict[str, Any]):
+            pointer = target.get("source_pointer")
+            pointer = pointer if isinstance(pointer, dict) else {}
+            provenance = target.get("candidate_bound_evidence")
+            provenance = provenance if isinstance(provenance, dict) else {}
+            source_objects = (provenance.get("source_provenance") or {}).get("source_objects")
+            source_objects = source_objects if isinstance(source_objects, dict) else {}
+            node_id = str(target.get("node_id") or target.get("candidate_id") or "")
+            source_record = source_objects.get(node_id)
+            source_record = source_record if isinstance(source_record, dict) else {}
+            file_path = str(pointer.get("file") or target.get("file") or target.get("probable_file") or "")
+            line_range = target.get("line_range")
+            line_range = line_range if isinstance(line_range, dict) else {}
+            source_hash = str(
+                pointer.get("source_sha256") or target.get("source_sha256")
+                or target.get("projection_source_sha256")
+                or source_record.get("current_source_sha256") or ""
+            )
+            class_name = str(target.get("probable_class") or target.get("class_name") or source_record.get("class_name") or "")
+            method_name = str(target.get("probable_method") or target.get("method_name") or target.get("symbol_name") or source_record.get("method_name") or "")
+            if not (file_path and source_hash and line_range.get("start") and line_range.get("end") and (class_name or method_name)):
+                return None
+            return (
+                file_path.replace("\\", "/").casefold(),
+                class_name.casefold(), method_name.casefold(),
+                line_range.get("start"), line_range.get("end"), source_hash,
+            )
+
+        runtime_keys = {
+            key for target in runtime_targets
+            if (key := physical_key(target)) is not None
+        }
+        source_candidates = [
+            candidate for candidate in source_candidates
+            if physical_key(candidate) not in runtime_keys
+        ]
+        source_candidates.sort(key=score_order)
+        advisory_localities = [
+            item for item in (projection.get("advisory_localities") or [])
+            if isinstance(item, dict)
+        ]
+        if (source_candidates or behavioral_source_candidates or behavioral_targets) and not targets:
+            query_text = query_text or "not supplied"
+            source_limit = min(
+                len(source_candidates),
+                5 if max_candidates is None else max(0, max_candidates),
+            )
+            displayed_sources = source_candidates[:source_limit]
+            assessment = projection.get("locality_assessment")
+            assessment = assessment if isinstance(assessment, dict) else {}
+            acceptance = str(assessment.get("acceptance_state") or "not_established")
+            lines = ["PECS LOCALITY PROJECTION", f"Query: {query_text}"]
+            if not source_candidates and (behavioral_source_candidates or behavioral_targets):
+                lines.append(
+                    "No supported implementation candidate identified; test sources are "
+                    "retained separately as behavioral evidence."
+                )
+            scope = projection.get("workspace_evidence_scope")
+            scope = scope if isinstance(scope, dict) else {}
+            workspace_root = str(
+                scope.get("source_workspace") or projection.get("workspace_root") or ""
+            )
+            if workspace_root:
+                scope_name = Path(workspace_root).name
+                role = str(scope.get("source_role") or "unspecified")
+                lines.append(f"Scope: {scope_name} ({role}).")
+            for index, candidate in enumerate(displayed_sources, 1):
+                pointer = candidate.get("source_pointer")
+                pointer = pointer if isinstance(pointer, dict) else {}
+                path = str(pointer.get("file") or candidate.get("file") or "unknown")
+                line_range = candidate.get("line_range")
+                if not isinstance(line_range, dict):
+                    line_range = pointer.get("line_range")
+                line_range = line_range if isinstance(line_range, dict) else {}
+                start_line = line_range.get("start")
+                end_line = line_range.get("end")
+                span = (
+                    f"lines {start_line}-{end_line}"
+                    if start_line is not None and end_line is not None
+                    else "line range unavailable"
+                )
+                symbol = candidate_label(candidate)
+                if symbol == path:
+                    identity = f"{path} ({span})"
+                else:
+                    identity = f"{path} -> {symbol} ({span})"
+                source_kind = str(candidate.get("candidate_kind") or "candidate")
+                source_kind = source_kind.replace("_", " ")
+                evidence_score = candidate.get("evidence_score")
+                evidence_score = evidence_score if isinstance(evidence_score, dict) else {}
+                score_value = evidence_score.get("value")
+                terms = candidate.get("matched_query_terms")
+                if not isinstance(terms, list):
+                    terms = evidence_score.get("matched_terms")
+                terms = [str(term) for term in (terms or []) if str(term).strip()]
+                match_text = (
+                    "; match=" + ",".join(dict.fromkeys(terms[:3]))
+                    if terms else "; match unknown"
+                )
+                path_scope = candidate_path_scope(path)
+                if path_scope and path_scope.startswith("possible Beta 2"):
+                    backup_copy = "backup path" in path_scope
+                    path_scope = "possible Beta 2 branch/test; role unverified"
+                    if backup_copy:
+                        path_scope += "; backup path"
+                elif path_scope == "backup-path copy; role unverified":
+                    path_scope = "backup path; role unverified"
+                scope_text = f"; {path_scope}" if path_scope else ""
+                candidate_line = (
+                    f"{index}. advisory {source_kind}: {identity}; "
+                    f"score {score_value if isinstance(score_value, int) else 'unavailable'} "
+                    f"(comparative){match_text}{scope_text}."
+                )
+                source_hash = str(
+                    pointer.get("source_sha256")
+                    or candidate.get("source_sha256")
+                    or candidate.get("projection_source_sha256")
+                    or ""
+                )
+                candidate_id = str(candidate.get("node_id") or candidate.get("candidate_id") or "")
+                qualifier = history_qualifier(candidate)
+                evidence_line = (
+                    f"Evidence: {compact_candidate_lanes(candidate)}; "
+                    f"SHA {source_hash[:10] if source_hash else 'unknown'}; "
+                    f"detail source_candidates/{candidate_id or index}."
+                )
+                lines.append(" ".join(
+                    part for part in (candidate_line, evidence_line, qualifier) if part
+                ))
+            total_candidates = (
+                len(source_candidates)
+                + len(runtime_targets)
+                + len(raw_advisory_localities)
+            )
+            eligible_count = len(source_candidates) + len(targets)
+            omitted_candidates = max(0, eligible_count - len(displayed_sources))
+            if omitted_candidates:
+                lines.append(
+                    f"{omitted_candidates} additional candidate(s) are available "
+                    "through candidate paging."
+                )
+            episodes_payload = projection.get("conversation_episode_evidence")
+            episodes_payload = episodes_payload if isinstance(episodes_payload, dict) else {}
+            episodes = [
+                episode for episode in (episodes_payload.get("episodes") or [])
+                if isinstance(episode, dict)
+            ]
+            artifact_refs = citations()
+            if artifact_refs:
+                lines.append(f"Artifacts: {artifact_refs}.")
+            if episodes:
+                labels = list(dict.fromkeys(
+                    str((episode.get("causality_assessment") or {}).get("state") or "")
+                    .replace("_", " ")
+                    for episode in episodes[:3]
+                    if isinstance(episode.get("causality_assessment"), dict)
+                    and (episode.get("causality_assessment") or {}).get("state")
+                ))
+                label_text = ", ".join(labels) if labels else "outcome unclassified"
+                lines.append(
+                    f"Related conversation evidence: {len(episodes)} episode(s), "
+                    f"{label_text}; not candidate-bound; reports unverified and "
+                    "causality not established."
+                )
+            overall_score = assessment.get("best_relevance_score")
+            if overall_score is not None:
+                lines.append(f"Overall structural relevance diagnostic: {overall_score}.")
+            lines.append(
+                f"Candidates are advisory; Locality acceptance: {acceptance.replace('_', ' ')}. "
+                "Scores are comparative, not probabilities or edit instructions; "
+                "unknown is not negative."
+            )
+            lines.append("Candidate paging and full evidence: projection handle.")
+            evidence_items = behavioral_source_candidates + behavioral_targets
+            if evidence_items:
+                lines.append("Behavioral evidence (not implementation candidates):")
+                for evidence_index, item in enumerate(evidence_items[:5], start=1):
+                    path = str(item.get("file") or item.get("probable_file") or "unknown")
+                    line_range = item.get("line_range")
+                    line_range = line_range if isinstance(line_range, dict) else {}
+                    lines.append(
+                        f"Test evidence {evidence_index}: {path}:{line_range.get('start', '?')}-"
+                        f"{line_range.get('end', '?')}; candidate paging and detail remain available."
+                    )
+            if withheld_target_count or withheld_source_candidate_count:
+                withheld_count = withheld_target_count + withheld_source_candidate_count
+                lines.append(
+                    f"{withheld_count} candidate(s) withheld from the ordinary card; "
+                    "details remain in structured evidence."
+                )
+            return "\n".join(lines)
+
+        source_limit = len(source_candidates)
+        ranked_candidate_lines: List[tuple] = []
+        if targets:
+            lines.insert(0, "PECS LOCALITY PROJECTION")
+        for index, candidate in enumerate(source_candidates[:source_limit], 1):
+            source_pointer = candidate.get("source_pointer")
+            source_pointer = source_pointer if isinstance(source_pointer, dict) else {}
+            line_range = candidate.get("line_range")
+            line_range = line_range if isinstance(line_range, dict) else {}
+            source_file = str(
+                source_pointer.get("file") or candidate.get("file") or "unknown"
+            )
+            line_text = f"{line_range.get('start', '?')}-{line_range.get('end', '?')}"
+            symbol = str(candidate.get("symbol_name") or "source symbol")
+            object_path = [source_file]
+            if candidate.get("probable_class"):
+                object_path.append(str(candidate["probable_class"]))
+            if candidate.get("probable_method"):
+                object_path.append(str(candidate["probable_method"]))
+            elif not candidate.get("probable_class"):
+                object_path.append(symbol)
+            evidence_score = candidate.get("evidence_score")
+            evidence_score = evidence_score if isinstance(evidence_score, dict) else {}
+            score_value = evidence_score.get("value")
+            score_label = (
+                f"Evidence score {score_value} (comparative)"
+                if isinstance(score_value, int) and not isinstance(score_value, bool)
+                else "candidate evidence score unavailable"
+            )
+            matched_terms = [
+                str(term) for term in candidate.get("matched_query_terms", [])
+                if isinstance(term, str) and term
+            ]
+            matched_context = evidence_score.get("matched_context_dimensions")
+            matched_context = (
+                matched_context if isinstance(matched_context, list)
+                else candidate.get("matched_context_dimensions", [])
+            )
+            context_label = (
+                f"; fields={','.join(str(item) for item in matched_context[:3])}"
+                if matched_context else ""
+            )
+            match_label = (
+                f"match={','.join(matched_terms[:6])}"
+                if matched_terms else "exact identifier match"
+            )
+            path_scope = candidate_path_scope(source_file)
+            if path_scope and path_scope.startswith("possible Beta 2"):
+                backup_copy = "backup path" in path_scope
+                path_scope = "possible Beta 2 branch/test; role unverified"
+                if backup_copy:
+                    path_scope += "; backup path"
+            elif path_scope == "backup-path copy; role unverified":
+                path_scope = "backup path; role unverified"
+            path_scope_label = f"; {path_scope}" if path_scope else ""
+            candidate_id = candidate.get("candidate_id") or candidate.get("node_id")
+            candidate_line = (
+                f"{{candidate_rank}}. advisory: {source_file}:{line_text} "
+                f"-> {' -> '.join(object_path[1:]) or 'file-level location'}; "
+                f"score {score_value if isinstance(score_value, int) else 'unavailable'} (comparative); "
+                f"{match_label}{context_label}{path_scope_label}."
+            )
+            source_hash = str(source_pointer.get("source_sha256") or "")
+            evidence_line = (
+                f"Evidence: {compact_candidate_lanes(candidate)}; "
+                f"SHA {source_hash[:10] if source_hash else 'unknown'}; "
+                f"detail source_candidates/{candidate_id or 'candidate'}."
+            )
+            ranked_candidate_lines.append(
+                (score_order(candidate), f"{candidate_line} {evidence_line}")
+            )
+        for candidate_index, target in enumerate(targets, 1):
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            coverage = evidence.get("evidence_coverage")
+            coverage = coverage if isinstance(coverage, dict) else {}
+
+            provenance = evidence.get("source_provenance")
+            objects = (
+                provenance.get("source_objects")
+                if isinstance(provenance, dict) else {}
+            )
+            objects = objects if isinstance(objects, dict) else {}
+            reference = evidence.get("candidate_node_id") or target.get("node_id")
+            record = objects.get(reference)
+            record = record if isinstance(record, dict) else {}
+            # Currentness is only assertable from the candidate's own source
+            # record.  With no record the state is unknown; claiming
+            # "not-current" from absent provenance would turn missing evidence
+            # into a negative claim about the source.
+            if not record:
+                currentness = "currentness: unknown"
+            elif record.get("source_currentness") == "matches_indexed_source":
+                currentness = "current"
+            else:
+                currentness = "not-current"
+
+            label = candidate_label(target)
+            path = str(target.get("file") or target.get("probable_file") or "not specified")
+            line_range = target.get("line_range")
+            line_range = line_range if isinstance(line_range, dict) else {}
+            start_line, end_line = line_range.get("start"), line_range.get("end")
+            evidence_score = target.get("evidence_score")
+            evidence_score = evidence_score if isinstance(evidence_score, dict) else {}
+            evidence_value = evidence_score.get("value")
+            if isinstance(evidence_value, int) and not isinstance(evidence_value, bool):
+                score_text = f"Evidence score {evidence_value} (comparative)"
+            else:
+                score_text = "candidate evidence score unavailable"
+            advisory_only = (
+                target.get("_advisory_only")
+                or target.get("authority_type") == "advisory"
+                or target.get("acceptance_state") == "not_established"
+            )
+            status_label = "advisory candidate" if advisory_only else "candidate"
+            if start_line is not None and end_line is not None:
+                range_text = f"{start_line}-{end_line}"
+            else:
+                range_text = "range unavailable"
+            scope_label = candidate_path_scope(path)
+            scope_suffix = f"; {scope_label}" if scope_label else ""
+            match_terms = evidence_score.get("matched_terms")
+            if not isinstance(match_terms, list):
+                match_terms = evidence.get("matched_query_terms")
+            match_terms = [str(term) for term in (match_terms or []) if str(term).strip()]
+            match_suffix = f"; match={','.join(match_terms[:3])}" if match_terms else ""
+            candidate_line = (
+                f"{{candidate_rank}}. {status_label}: {path}:{range_text} -> {label}; "
+                f"score {evidence_value if isinstance(evidence_value, int) else 'unavailable'} "
+                f"(comparative){match_suffix}{scope_suffix}."
+            )
+            candidate_parts = [candidate_line]
+
+            source_pointer = target.get("source_pointer")
+            source_pointer = source_pointer if isinstance(source_pointer, dict) else {}
+            source_hash = str(
+                source_pointer.get("source_sha256")
+                or target.get("source_sha256")
+                or target.get("projection_source_sha256")
+                or ""
+            )
+            currentness_text = (
+                "verified current source"
+                if record.get("source_currentness") == "matches_indexed_source"
+                else "currentness: unknown"
+                if not record
+                else "source does not match indexed content"
+            )
+            candidate_parts.append(
+                f"Evidence: {compact_candidate_lanes(target)}; "
+                f"{currentness_text}; SHA {source_hash[:10] if source_hash else 'unknown'}; "
+                f"detail handle candidate {candidate_index}."
+            )
+            wiring = evidence.get("candidate_wiring_summary")
+            wiring = wiring if isinstance(wiring, dict) else {}
+            anchor_count = wiring.get("producer_anchor_count", 0)
+            if isinstance(anchor_count, int) and anchor_count > 0:
+                wiring_paths = wiring.get("paths")
+                wiring_paths = wiring_paths if isinstance(wiring_paths, list) else []
+                if wiring_paths and isinstance(wiring_paths[0], dict):
+                    route = wiring_paths[0]
+                    labels = route.get("node_labels")
+                    labels = labels if isinstance(labels, list) else []
+                    edge_types = route.get("edge_types")
+                    edge_types = edge_types if isinstance(edge_types, list) else []
+                    route_parts = []
+                    for index, label in enumerate(labels):
+                        route_parts.append(str(label))
+                        if index < len(edge_types):
+                            route_parts.append(f"-[{edge_types[index]}]->")
+                    route_text = " ".join(route_parts)
+                    if len(route_text) > 140:
+                        route_text = route_text[:137].rstrip() + "..."
+                    direction_label = {
+                        "producer_to_candidate": "producer to candidate",
+                        "candidate_to_producer": "candidate to producer",
+                    }.get(route.get("route_direction"))
+                    direction_suffix = (
+                        f"; route direction {direction_label}"
+                        if direction_label else ""
+                    )
+                    candidate_parts.append(
+                        "Static possible wiring (not observed): "
+                        f"{route_text or str(route.get('edge_count', 0)) + ' edge(s)'}"
+                        f"{direction_suffix}; runtime unknown."
+                    )
+                elif wiring.get("state") == "same_node_only":
+                    candidate_parts.append(
+                        "Producer anchor is this candidate; no separate edge path; "
+                        "runtime unknown."
+                    )
+                else:
+                    candidate_parts.append(
+                        "Static wiring path unavailable; runtime unknown."
+                    )
+
+            qualifier = history_qualifier(target)
+            if qualifier:
+                candidate_parts.append(qualifier)
+
+            contradictions = evidence.get("contradictions")
+            contradictions = (
+                contradictions if isinstance(contradictions, dict) else {}
+            )
+            observed = contradictions.get("observed") or []
+            if observed:
+                first = observed[0]
+                if not isinstance(first, dict):
+                    candidate_parts.append(
+                        f"Contradiction: {first}; precedence not established."
+                    )
+                else:
+                    kind = first.get("kind")
+                    # Render the source-provided precedence verbatim when the
+                    # evidence supplies one.  "none_inferred" already means "no
+                    # precedence was inferred", so it keeps the established
+                    # wording and ordinary output stays byte-stable.
+                    precedence = first.get("precedence")
+                    if isinstance(precedence, str) and precedence.strip() and (
+                        precedence.strip() != "none_inferred"
+                    ):
+                        readable_kind = str(kind or "contradiction").replace("_", " ")
+                        readable_precedence = precedence.strip().replace("_", " ")
+                        candidate_parts.append(
+                            f"Contradiction: {readable_kind}; source precedence: "
+                            f"{readable_precedence}."
+                        )
+                    else:
+                        readable_kind = str(kind or "unclassified contradiction").replace("_", " ")
+                        candidate_parts.append(
+                            f"Contradiction: {readable_kind}; no precedence established."
+                        )
+            ranked_candidate_lines.append((score_order(target), " ".join(candidate_parts)))
+
+        candidate_limit = (
+            5 if max_candidates is None else max(0, max_candidates)
+        )
+        ranked_candidate_lines.sort(key=lambda item: item[0])
+        selected_candidate_lines = ranked_candidate_lines[:candidate_limit]
+        lines.extend(
+            rendered.replace("{candidate_rank}", str(index))
+            for index, (_, rendered) in enumerate(selected_candidate_lines, 1)
+        )
+
+        evidence_items = behavioral_source_candidates + behavioral_targets
+        if evidence_items:
+            lines.append("Behavioral evidence (not implementation candidates):")
+            for evidence_index, item in enumerate(evidence_items[:5], start=1):
+                path = str(item.get("file") or item.get("probable_file") or "unknown")
+                line_range = item.get("line_range")
+                line_range = line_range if isinstance(line_range, dict) else {}
+                lines.append(
+                    f"Test evidence {evidence_index}: {path}:{line_range.get('start', '?')}-"
+                    f"{line_range.get('end', '?')}; candidate paging and detail remain available."
+                )
+        if not targets and not source_candidates and evidence_items:
+            lines.append("No supported implementation candidate identified; test sources remain behavioral evidence.")
+
+        episode_payload = projection.get("conversation_episode_evidence")
+        episode_payload = episode_payload if isinstance(episode_payload, dict) else {}
+        episodes = [
+            episode for episode in (episode_payload.get("episodes") or [])
+            if isinstance(episode, dict)
+        ]
+        candidate_ids = {
+            str(target.get("node_id") or target.get("candidate_id") or "")
+            for target in targets
+            if target.get("node_id") or target.get("candidate_id")
+        }
+        unbound_episodes = []
+        for episode in episodes:
+            binding = episode.get("candidate_binding")
+            binding = binding if isinstance(binding, dict) else {}
+            object_ids = {
+                str(value) for value in (binding.get("object_ids") or [])
+                if str(value)
+            }
+            if not object_ids.intersection(candidate_ids):
+                unbound_episodes.append(episode)
+        if unbound_episodes:
+            episode_ids = [
+                str(episode.get("episode_id"))
+                for episode in unbound_episodes[:2]
+                if episode.get("episode_id")
+            ]
+            omitted_unbound = len(unbound_episodes) - len(episode_ids)
+            pointer_text = ", ".join(episode_ids)
+            if omitted_unbound > 0:
+                pointer_text += f", +{omitted_unbound} more"
+            truncation = (
+                "; episode selection is truncated"
+                if episode_payload.get("episodes_truncated")
+                else ""
+            )
+            lines.append(
+                f"Related history: {len(unbound_episodes)} retrieved episode(s) are "
+                f"not linked to these candidates{truncation}; inspect {pointer_text or 'episode details'} "
+                "through the projection handle; causality not established."
+            )
+
+        for withheld in withheld_runtime_targets[:2]:
+            qualifier = history_qualifier(withheld)
+            if not qualifier:
+                continue
+            node_id = str(withheld.get("node_id") or "unresolved")
+            lines.append(
+                f"history {node_id[-12:]}: {qualifier}; locality withheld"
+            )
+
+        if not source_candidates and not ranked_candidate_lines:
+            no_candidate = (
+                "no candidate locality resolved for this query "
+                f"(score basis: {citations()})"
+            )
+            withheld_count = withheld_target_count + withheld_source_candidate_count
+            if withheld_count:
+                no_candidate += (
+                    f"; {withheld_count} candidate(s) withheld; "
+                    "details remain in structured evidence"
+                )
+            withheld_history = [
+                line for line in lines if line.startswith("history ")
+            ]
+            return "\n".join([no_candidate, *withheld_history])
+
+        artifact_names = citations()
+        if artifact_names:
+            lines.append(f"Artifacts: {artifact_names}.")
+
+        remaining = len(ranked_candidate_lines) - len(selected_candidate_lines)
+        if remaining > 0:
+            lines.append(f"{remaining} additional candidate(s) available through paging.")
+        if withheld_target_count:
+            lines.append(
+                f"{withheld_target_count} candidate(s) withheld from the ordinary card; "
+                "details remain in structured evidence"
+            )
+        if withheld_source_candidate_count:
+            lines.append(
+                f"{withheld_source_candidate_count} source candidate(s) withheld; "
+                "details remain in structured evidence"
+            )
+
+        if not lines:
+            # Zero candidates: state that plainly.  A citation line alone would
+            # read as a scored result with no locality, which is worse than
+            # saying nothing was resolved.
+            return (
+                "no candidate locality resolved for this query "
+                f"(score basis: {citations()})"
+            )
+
+        assessment = projection.get("locality_assessment")
+        assessment = assessment if isinstance(assessment, dict) else {}
+        acceptance = str(assessment.get("acceptance_state") or "not_established")
+        lines.append(
+            f"Candidates are advisory. Acceptance: {acceptance.replace('_', ' ')}; "
+            "scores are comparative, "
+            "not probabilities or edit instructions. Unknown is not negative."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def generate_operational_guidance(projection: Dict[str, Any]) -> str:
+        """Render the compact locality card; full details remain in its handles."""
+        return ProjectionHardener.render_locality_card(projection)
+
+    @staticmethod
+    def render_detailed_projection(projection: Dict[str, Any]) -> str:
+        """Render the long-form projection used for drill-down.
+
+        This is the full structural narrative (per-candidate evidence summary,
+        relationships, attributed history, provenance digests).  It is not the
+        ordinary consumer output; the card links here by name.
+        """
+
+        def items(value: Any) -> List[Any]:
+            if value is None:
+                return []
+            return value if isinstance(value, list) else [value]
+
+        def compact(value: Any) -> str:
+            if isinstance(value, dict):
+                return "; ".join(
+                    f"{key}={compact(item)}"
+                    for key, item in list(value.items())[:4]
+                )
+            if isinstance(value, (list, tuple)):
+                return ", ".join(compact(item) for item in list(value)[:4])
+            return str(value)
+
+        def digest(value: Any) -> str:
+            """Abbreviate a long hash in prose; the full value stays structured."""
+            text = str(value or "")
+            if len(text) >= 32 and all(c in "0123456789abcdefABCDEF" for c in text):
+                return text[:10]
+            return text
+
+        def short_query() -> str:
+            canonical = projection.get("canonical_query")
+            if isinstance(canonical, dict):
+                issue = canonical.get("issue")
+                if isinstance(issue, str) and issue.strip():
+                    text = " ".join(issue.split())
+                    return text if len(text) <= 90 else text[:87].rstrip() + "…"
+            return "not supplied"
+
+        def object_label(target: Dict[str, Any]) -> str:
+            cls = str(target.get("probable_class") or "").strip()
+            method = str(target.get("probable_method") or "").strip()
+            resolved = target.get("resolved_symbol")
+            if cls and method:
+                return f"{cls}.{method}"
+            if method:
+                return method
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+            return ("file-level only; method/function is not resolved by this "
+                    "projection.")
+
+        def matched_terms(evidence: Dict[str, Any]) -> List[str]:
+            coverage = evidence.get("evidence_coverage")
+            coverage = coverage if isinstance(coverage, dict) else {}
+            concept = coverage.get("query_concept_coverage")
+            direct = items(evidence.get("matched_query_terms"))
+            if direct:
+                return [str(t) for t in direct if str(t)]
+            if isinstance(concept, dict):
+                return [str(t) for t in items(concept.get("matched")) if str(t)]
+            return []
+
+        def why_relevant(target: Dict[str, Any], evidence: Dict[str, Any],
+                         status: Dict[str, Any]) -> Tuple[str, List[str], str]:
+            bits: List[str] = []
+            terms = matched_terms(evidence)
+            if terms:
+                bits.append("query terms: " + ", ".join(dict.fromkeys(terms))[:60])
+            sources: List[str] = []
+            match_rows: List[str] = []
+            for cluster in items(evidence.get("clusters"))[:1]:
+                if not isinstance(cluster, dict):
+                    continue
+                for contribution in items(cluster.get("contributions"))[:3]:
+                    if not isinstance(contribution, dict):
+                        continue
+                    src = (contribution.get("evidence_source")
+                           or contribution.get("contributing_source")
+                           or contribution.get("source")
+                           or contribution.get("source_file"))
+                    if not src:
+                        continue
+                    sources.append(f"source={src}")
+                    term_bits = []
+                    for key in ("matched_query_terms", "matched_values"):
+                        if contribution.get(key):
+                            term_bits.append(
+                                f"{key}={compact(contribution[key])}"
+                            )
+                    if term_bits:
+                        match_rows.append(f"source={src}; " + "; ".join(term_bits))
+            if sources:
+                bits.append(", ".join(dict.fromkeys(sources)))
+            key = next(
+                (k for k in ("relevance_score", "confidence", "correlation_score")
+                 if isinstance(target.get(k), (int, float))
+                 and not isinstance(target.get(k), bool)),
+                None,
+            )
+            if key:
+                semantics = (status.get("confidence_semantics")
+                             or status.get("relevance_score_semantics"))
+                if (semantics == "structural_query_relevance_not_probability"
+                        or target.get("evidence_type") == "structural_correlation"):
+                    score_text = (
+                        f"Structural query relevance (not probability): {target[key]}"
+                    )
+                else:
+                    score_text = f"Reported {key}: {target[key]}"
+            else:
+                score_text = ""
+            return ("; ".join(bits) or "no distinguishing evidence in this projection",
+                    match_rows, score_text)
+
+        def candidate_source_line(target: Dict[str, Any],
+                                  evidence: Dict[str, Any]) -> Optional[str]:
+            prov = evidence.get("source_provenance")
+            objects = prov.get("source_objects") if isinstance(prov, dict) else {}
+            if not isinstance(objects, dict):
+                return None
+            ref = evidence.get("candidate_node_id") or target.get("node_id")
+            record = objects.get(ref)
+            if not isinstance(record, dict):
+                return None
+            rng = record.get("source_range")
+            span = (f"{rng.get('start')}-{rng.get('end')}"
+                    if isinstance(rng, dict) else "unavailable")
+            identity = ".".join(
+                v for v in (record.get("class_name"), record.get("method_name")) if v
+            ) or "file-level"
+            bits = [f"Candidate source: {record.get('source_file') or 'unavailable'} "
+                    f"{identity} lines={span}",
+                    f"source-currentness={record.get('source_currentness', 'unknown')}"]
+            if record.get("current_source_sha256"):
+                bits.append(f"source_sha256={digest(record['current_source_sha256'])}")
+            return "; ".join(bits)
+
+        def related_rows(evidence: Dict[str, Any], file_path: str) -> List[str]:
+            rows: List[str] = []
+            for cluster in items(evidence.get("clusters"))[:1]:
+                if not isinstance(cluster, dict):
+                    continue
+                cluster_id = cluster.get("cluster_id") or "cluster"
+                contributions = items(cluster.get("contributions"))
+                edges = items(cluster.get("incident_edges"))
+                rows.append(
+                    f"   - {file_path}: Evidence group: {cluster_id}; "
+                    f"{len(contributions)} contributing source(s), "
+                    f"{len(edges)} static relationship(s)."
+                )
+                for edge in edges[:3]:
+                    if not isinstance(edge, dict):
+                        continue
+                    edge_type = (edge.get("edge_type") or edge.get("type")
+                                 or "relationship")
+                    src = (edge.get("source_node_id") or edge.get("source")
+                           or edge.get("from") or edge.get("source_node"))
+                    dst = (edge.get("target_node_id") or edge.get("target")
+                           or edge.get("to") or edge.get("target_node"))
+                    if src or dst:
+                        rows.append(
+                            f"   - {file_path}: Static relationship ({edge_type}): "
+                            f"{src or '?'} -> {dst or '?'}"
+                        )
+            return rows
+
+        def history_rows(evidence: Dict[str, Any], file_path: str):
+            history = evidence.get("historical_evidence")
+            history = history if isinstance(history, dict) else {}
+            state = str(history.get("state") or "unknown")
+            rows: List[str] = []
+            index_pointer = None
+            if state == "unknown":
+                return (["   - " + file_path + ": none bound to this locality "
+                         "(absence is not negative evidence)"], None, False)
+            if state == "unavailable":
+                return (["   - " + file_path + ": unavailable for this locality"],
+                        None, False)
+            for record in items(history.get("records"))[:3]:
+                if not isinstance(record, dict):
+                    continue
+                pointer = record.get("source_pointer")
+                pointer = pointer if isinstance(pointer, dict) else {}
+                if pointer.get("artifact") and not index_pointer:
+                    index_pointer = str(pointer["artifact"])
+                parts = [f"{record.get('role') or 'unknown'}-reported"]
+                outcome = record.get("source_reported_outcome")
+                if outcome:
+                    parts.append(str(outcome))
+                revision = record.get("code_revision_state")
+                if revision and revision != "unknown":
+                    parts.append(f"source {revision}")
+                for key in ("source_code_sha256", "current_source_sha256"):
+                    value = record.get(key)
+                    if value:
+                        parts.append(f"{key}={digest(value)}")
+                parts.append("independent_verification="
+                             + str(record.get("independent_verification")
+                                   or "not_established"))
+                details = "; ".join(parts)
+                artifact = pointer.get("artifact")
+                thread, msg = pointer.get("thread_id"), pointer.get("message_id")
+                locator = []
+                if msg:
+                    locator.append(f"message_id={msg}")
+                if thread:
+                    locator.append(f"thread_id={thread}")
+                turn = pointer.get("turn_id") or record.get("turn_id")
+                if turn:
+                    locator.append(f"turn_id={turn}")
+                if locator:
+                    details += " " + " ".join(locator)
+                if pointer.get("text_sha256"):
+                    details += f" text_sha256={digest(pointer['text_sha256'])}"
+                if artifact:
+                    if not index_pointer:
+                        index_pointer = str(artifact)
+                rows.append("   - " + file_path + ": "
+                            + "Source-reported candidate history (not independent "
+                              "validation): " + details)
+            for episode in items(history.get("episodes"))[:1]:
+                if not isinstance(episode, dict):
+                    continue
+                assessment = episode.get("causality_assessment")
+                assessment = assessment if isinstance(assessment, dict) else {}
+                dims = [
+                    f"{d.get('quality')}({d.get('polarity')})"
+                    for d in items(episode.get("reaction_dimensions"))[:3]
+                    if isinstance(d, dict)
+                ]
+                bits = [f"episode {episode.get('episode_id', 'unavailable')}"]
+                if assessment.get("state"):
+                    bits.append(str(assessment["state"]))
+                attribution = episode.get("reaction_attribution")
+                attribution = attribution if isinstance(attribution, dict) else {}
+                if attribution.get("state") == "embedded_material_unattributed":
+                    user_pointer = next((
+                        pointer for pointer in items(episode.get("source_pointers"))
+                        if isinstance(pointer, dict) and pointer.get("role") == "user"
+                    ), {})
+                    message_id = user_pointer.get("message_id") or "source message"
+                    bits.append(
+                        f"embedded report at {message_id} is cited but not classified as user feedback"
+                    )
+                if dims:
+                    bits.append("wording: " + ", ".join(dims))
+                bits.append("attempt→reaction link not established; implementation "
+                            "causality not independently established")
+                rows.append("   - " + file_path + ": " + "; ".join(bits))
+                transition = episode.get("subject_transition")
+                if transition:
+                    rows.append(
+                        f"     Episode subject continuity: {transition} "
+                        "(retrieval signal only; not candidate attribution)."
+                    )
+                progress_types = [
+                    str(item.get("type")) for item in
+                    items(episode.get("progress_cues"))
+                    if isinstance(item, dict) and item.get("type")
+                ]
+                if progress_types:
+                    rows.append(
+                        "     User-reported progress cue: "
+                        + ",".join(progress_types)
+                        + " (partial progress; not a verified fix or acceptance)."
+                    )
+            total = int(history.get("total_record_count") or 0)
+            if total > 3:
+                rows.append(
+                    f"   - {file_path}: {total} records total; additional records "
+                    "reachable via the conversation history index"
+                )
+            reported = sorted({
+                str(r.get("source_reported_outcome"))
+                for r in items(history.get("records"))
+                if isinstance(r, dict) and r.get("source_reported_outcome")
+            })
+            if len(reported) > 1:
+                rows.append(
+                    f"   - {file_path}: Contradictory source-reported outcomes: "
+                    f"{', '.join(reported)}; no precedence is inferred."
+                )
+            return rows, index_pointer, True
+
+        def runtime_rows(evidence: Dict[str, Any], file_path: str) -> List[str]:
+            runtime = evidence.get("runtime_evidence")
+            runtime = runtime if isinstance(runtime, dict) else {}
+            state = str(runtime.get("state") or "unknown")
+            if state in ("unknown", "unavailable", "unattributed", "other_candidate"):
+                return [f"   - {file_path}: {state} (not observed; absence is not "
+                        "negative evidence)"]
+            rows: List[str] = []
+            for record in items(runtime.get("records"))[:2]:
+                if not isinstance(record, dict):
+                    continue
+                bits = [f"state={record.get('state') or state}"]
+                if record.get("observation_id"):
+                    bits.append(f"observation={record['observation_id']}")
+                if record.get("workspace_root"):
+                    bits.append(f"workspace_root={record['workspace_root']}")
+                if record.get("observed_at"):
+                    bits.append(f"observed_at={record['observed_at']}")
+                if record.get("valid_until"):
+                    bits.append(f"valid_until={record['valid_until']}")
+                if record.get("source_pointer"):
+                    ptr = record["source_pointer"]
+                    if isinstance(ptr, dict) and ptr.get("artifact"):
+                        pointer_bits = [f"artifact={ptr['artifact']}"]
+                        if ptr.get("artifact_sha256"):
+                            pointer_bits.append(
+                                f"artifact_sha256={ptr['artifact_sha256']}"
+                            )
+                        if ptr.get("observation_id"):
+                            pointer_bits.append(f"observation_id={ptr['observation_id']}")
+                        bits.append("; ".join(pointer_bits))
+                rows.append(f"   - {file_path}: Candidate-bound runtime observation: "
+                            + "; ".join(bits))
+            return rows or [f"   - {file_path}: {state}"]
+
+        def uncertainty_rows(target: Dict[str, Any], evidence: Dict[str, Any],
+                             history_state: Optional[str]) -> List[str]:
+            file_path = target.get("file") or target.get("probable_file") or "?"
+            out: List[str] = []
+            contradictions = evidence.get("contradictions")
+            contradictions = (contradictions
+                              if isinstance(contradictions, dict) else {})
+            observed = items(contradictions.get("observed"))
+            if observed:
+                out.append("   - " + file_path
+                           + ": Contradictory evidence (kept visible; no precedence "
+                           "inferred unless stated):")
+                for item in observed[:2]:
+                    if not isinstance(item, dict):
+                        continue
+                    out.append(
+                        f"     {item.get('kind', 'contradiction')}: "
+                        f"{compact(item.get('values'))}; precedence="
+                        f"{item.get('precedence', 'none_inferred')}; "
+                        f"class={item.get('source_class', 'unknown')}"
+                    )
+                out.append(
+                    "     Conflicting source-reported evidence; no precedence is "
+                    "inferred and neither side is treated as verified."
+                )
+            else:
+                out.append("   - " + file_path
+                           + ": Contradictory evidence: none observed in bound "
+                           "evidence (absence is not confirmation).")
+            return out
+
+        def coverage_row(file_path: str, evidence: Dict[str, Any]) -> Optional[str]:
+            coverage = evidence.get("evidence_coverage")
+            if not isinstance(coverage, dict):
+                return None
+            labels = (
+                ("physical_identity", "physical_identity"),
+                ("static_topology", "static_topology"),
+                ("runtime_observation", "runtime_observation"),
+                ("runtime_activation", "runtime_activation"),
+                ("chat_history", "chat_history"),
+                ("conversation_episodes", "conversation_episodes"),
+            )
+            states = []
+            for key, label in labels:
+                block = coverage.get(key)
+                if isinstance(block, dict):
+                    states.append(f"{label}={block.get('state', 'unknown')}")
+            if not states:
+                return None
+            return ", ".join(states)
+
+        targets = projection.get("runtime_targets")
+        targets = targets if isinstance(targets, list) else []
+        status = projection.get("pecs_lite_status")
+        status = status if isinstance(status, dict) else {}
+        validation = projection.get("pecs_context_validation")
+        validation = validation if isinstance(validation, dict) else {}
+
+        lines: List[str] = ["PECS LOCALITY PROJECTION", ""]
+        lines.append(f"Query: {short_query()}")
+        lines.append(
+            "Scores are shown as reported, with no cutoff: lower support calls for "
+            "corroboration, not automatic rejection; higher support still requires "
+            "source verification."
+        )
+
+        concepts: List[str] = []
+        for target in targets:
+            if not isinstance(target, dict):
+                continue
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            concepts.extend(matched_terms(evidence))
+        lines.append(
+            "Relevant functionality: "
+            + (", ".join(list(dict.fromkeys(concepts))[:8]) if concepts else "not resolved")
+        )
+        lines.append("")
+
+        if not targets:
+            error = projection.get("error")
+            lines.append(
+                "No candidate locality was supplied in this projection"
+                + (f": {error}" if error else ".")
+            )
+            lines.append("")
+            lines.append(
+                "PECS does not decide which locality is correct; independently "
+                "inspect current source before editing."
+            )
+            return "\n".join(lines)
+
+        lines.append("PRIMARY CANDIDATES")
+        inspection: List[str] = []
+        related: List[str] = []
+        history: List[str] = []
+        runtime: List[str] = []
+        uncertainty: List[str] = []
+        coverage_seen: List[str] = []
+        provenance_seen: List[str] = []
+        registry_seen: List[str] = []
+
+        for index, target in enumerate(targets, 1):
+            if not isinstance(target, dict):
+                continue
+            evidence = target.get("candidate_bound_evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            file_path = (target.get("file") or target.get("probable_file")
+                         or "not specified")
+            role = target.get("authority_type") or "not specified"
+            rng = target.get("line_range")
+            rng = rng if isinstance(rng, dict) else {}
+            start, end = rng.get("start"), rng.get("end")
+            span = (f"{start}-{end}" if start is not None or end is not None
+                    else "range unavailable")
+            identity = target.get("node_id")
+            runtime_block = evidence.get("runtime_evidence")
+            runtime_state = (runtime_block.get("state")
+                             if isinstance(runtime_block, dict) else None)
+            history_block = evidence.get("historical_evidence")
+            history_block = history_block if isinstance(history_block, dict) else {}
+            history_state = history_block.get("state")
+
+            lines.append("")
+            lines.append(f"{index}. {file_path} → {object_label(target)}  ({role})")
+            lines.append(f"   File: {file_path}")
+            cls_name = str(target.get("probable_class") or "").strip()
+            mth_name = str(target.get("probable_method") or "").strip()
+            resolved_symbol = target.get("resolved_symbol")
+            head_bits = []
+            if cls_name or mth_name:
+                head_bits.append("Code object: "
+                                 + ".".join(p for p in (cls_name, mth_name) if p))
+            if resolved_symbol:
+                head_bits.append(
+                    f"Resolved symbol reported: {compact(resolved_symbol)}"
+                )
+            if head_bits:
+                lines.append("   " + "; ".join(head_bits))
+            if start is not None or end is not None:
+                head_bits = [f"Projected source range: {start}-{end} {file_path}"]
+            else:
+                head_bits = [f"Projected source range: unavailable in {file_path}"]
+            if identity:
+                head_bits.append(f"PECS identity: {identity}")
+            lines.append("   " + "; ".join(head_bits))
+            why_text, why_matches, score_text = why_relevant(target, evidence, status)
+            lines.append(f"   why: {why_text}")
+            for match_row in why_matches[:2]:
+                related.append(f"   - {file_path}: matched {match_row}")
+            contradictions_block = evidence.get("contradictions")
+            contradictions_block = (contradictions_block
+                                    if isinstance(contradictions_block, dict) else {})
+            contradiction_count = len(items(contradictions_block.get("observed")))
+            episode_count = len(items(history_block.get("episodes")))
+            record_count = int(history_block.get("total_record_count") or 0)
+            coverage = coverage_row(file_path, evidence)
+            integrity_text = str(target.get("integrity") or "not reported")
+            lines.append(
+                f"   Evidence summary: integrity={integrity_text}"
+                f"; runtime={runtime_state if runtime_state is not None else 'unknown'}"
+                f"; history={history_state if history_state is not None else 'unknown'}"
+                f" ({record_count} record(s)); episodes={episode_count}"
+                f"; contradictions="
+                + ("available" if contradiction_count else "none_observed")
+            )
+            # The summary already carries the runtime/history states; repeat the
+            # explicit status sentence only when it adds information (an absent
+            # state, or a state other than "unknown").
+            needs_status = (
+                runtime_state is None or history_state is None
+                or runtime_state != "unknown" or history_state != "unknown"
+            )
+            if needs_status:
+                lines.append(
+                    f"   Source correspondence integrity: {integrity_text}"
+                    " (integrity result, not an engineering decision)"
+                    + (f"; {score_text}" if score_text else "")
+                    + "; Runtime evidence status: "
+                    + str(runtime_state if runtime_state is not None
+                          else "not supplied")
+                    + " (not application-runtime confirmation). Candidate-bound "
+                    "historical evidence status: "
+                    + str(history_state if history_state is not None
+                          else "not supplied")
+                    + "."
+                )
+            elif score_text:
+                lines.append(
+                    f"   Source correspondence integrity: {integrity_text}"
+                    " (integrity result, not an engineering decision)"
+                    f"; {score_text}"
+                )
+            provenance = evidence.get("source_provenance")
+            if isinstance(provenance, dict):
+                bits = []
+                artifacts = [
+                    a for a in items(provenance.get("artifacts"))
+                    if isinstance(a, dict) and a.get("state") == "available"
+                ]
+                if artifacts:
+                    bits.append("; ".join(
+                        f"{a.get('artifact')} sha256={digest(a.get('artifact_sha256'))}"
+                        for a in artifacts[:2]
+                    ))
+                if provenance.get("graph_hash"):
+                    bits.append(f"graph={digest(provenance['graph_hash'])}")
+                if bits:
+                    provenance_seen.append("; ".join(bits))
+            registry = evidence.get("registry_context")
+            if isinstance(registry, dict):
+                registry_seen.append(
+                    "Registry context (non-ranking, exact-node membership): "
+                    f"{registry.get('membership_state', 'unknown')}."
+                )
+
+            inspection.append(
+                f"   - inspect {file_path} lines {span}"
+                + (f" [{identity}]" if identity else "")
+            )
+            source_line = candidate_source_line(target, evidence)
+            if source_line:
+                inspection.append("   - " + source_line)
+            related.extend(related_rows(evidence, file_path))
+            hrows, index_pointer, bound = history_rows(evidence, file_path)
+            history.extend(hrows)
+            if index_pointer:
+                inspection.append(f"   - history index: {index_pointer}")
+            runtime.extend(runtime_rows(evidence, file_path))
+            activation = evidence.get("runtime_activation_context")
+            if isinstance(activation, dict):
+                for record in items(activation.get("records"))[:1]:
+                    if not isinstance(record, dict):
+                        continue
+                    details = [
+                        f"{key}={record[key]}"
+                        for key in ("event", "source", "target", "runtime_zone",
+                                    "timestamp", "application_runtime_confirmation")
+                        if record.get(key) is not None
+                    ]
+                    runtime.append("   - " + file_path + ": PECS activation record: "
+                                   + "; ".join(details))
+                    pointer = record.get("source_pointer")
+                    if isinstance(pointer, dict):
+                        pointer_details = [
+                            f"{key}={pointer[key]}"
+                            for key in ("artifact", "artifact_sha256", "line")
+                            if pointer.get(key) is not None
+                        ]
+                        if pointer_details:
+                            inspection.append("   - activation source pointer: "
+                                              + "; ".join(pointer_details))
+            uncertainty.extend(uncertainty_rows(target, evidence, history_state))
+            row = coverage_row(file_path, evidence)
+            if row:
+                uncertainty.insert(
+                    0,
+                    "   - " + file_path + ": Evidence coverage by source (unknown "
+                    "means no qualifying evidence, not negative evidence): " + row,
+                )
+                coverage_seen.append(row)
+
+        lines.append("")
+        lines.append("UNCERTAINTY")
+        lines.extend(dict.fromkeys(uncertainty))
+        if not uncertainty:
+            lines.append("   - none reported")
+        lines.append(
+            "   - relevance is traversal priority, not correctness or mutation "
+            "ownership"
+        )
+
+        lines.append("")
+        lines.append("RELATED IMPLEMENTATION")
+        lines.extend(dict.fromkeys(related)
+                     or ["   - no material cross-object relationship reported"])
+
+        lines.append("")
+        lines.append("HISTORICAL EVIDENCE")
+        unique_history = list(dict.fromkeys(history))
+        if (len(targets) > 1 and len(unique_history) == len(targets)
+                and len({h.split(": ", 1)[-1] for h in unique_history}) == 1):
+            lines.append("   - none bound to any candidate above (absence is not "
+                         "negative evidence)")
+        else:
+            lines.extend(unique_history
+                         or ["   - no attributed history for these candidates"])
+        if not any(h.split(": ", 1)[-1].startswith(("Source-reported", "episode"))
+                   for h in unique_history):
+            lines.append(
+                "   - If this workspace has conversation history, it is not bound to "
+                "these localities; inspect the cited history index."
+            )
+
+        lines.append("")
+        lines.append("RUNTIME EVIDENCE")
+        unique_runtime = list(dict.fromkeys(runtime))
+        if (len(targets) > 1 and len(unique_runtime) == len(targets)
+                and len({r.split(": ", 1)[-1] for r in unique_runtime}) == 1):
+            lines.append("   - Runtime evidence status: unknown for every candidate "
+                         "(not observed; absence is not negative evidence)")
+        else:
+            lines.extend(unique_runtime
+                         or ["   - Runtime evidence status: unknown (not observed)"])
+
+        lines.append("")
+        lines.append("INSPECTION POINTERS")
+        lines.extend(dict.fromkeys(inspection) or ["   - unavailable"])
+
+        shared_registry = list(dict.fromkeys(registry_seen))
+        if len(shared_registry) == 1 and len(targets) > 1:
+            lines.append("   - " + shared_registry[0] + " (applies to all candidates)")
+        elif shared_registry:
+            lines.extend("   - " + entry for entry in shared_registry)
+
+        shared_provenance = list(dict.fromkeys(provenance_seen))
+        if shared_provenance:
+            if len(shared_provenance) == 1 and len(targets) > 1:
+                lines.append(
+                    "   - Structural provenance (artifact hashes, not source hashes; "
+                    "identical for all candidates above): " + shared_provenance[0]
+                )
+            else:
+                for entry in shared_provenance:
+                    lines.append(
+                        "   - Structural provenance (artifact hashes, not source "
+                        "hashes): " + entry
+                    )
+
+        # Workspace conversation-history coverage is separate from candidate-bound
+        # evidence; report its source state so a consumer can tell "no history
+        # ingested" from "history exists but is unbound to this locality".
+        history_coverage = projection.get("conversation_history_evidence")
+        if not isinstance(history_coverage, dict):
+            history_coverage = projection.get("conversation_history_coverage")
+        if isinstance(history_coverage, dict):
+            counts = []
+            if history_coverage.get("indexed_thread_count") is not None:
+                counts.append(f"{history_coverage['indexed_thread_count']} indexed threads")
+            if history_coverage.get("indexed_message_count") is not None:
+                counts.append(f"{history_coverage['indexed_message_count']} indexed messages")
+            suffix = f" ({', '.join(counts)})" if counts else ""
+            lines.append(
+                "   - Workspace conversation history is separate from candidate-bound "
+                f"evidence; source state: "
+                f"{history_coverage.get('source_state', 'not reported')}{suffix}. It "
+                "does not confirm a current code location."
+            )
+        elif ("conversation_history_evidence" in projection
+              or "conversation_history_coverage" in projection):
+            lines.append(
+                "   - Workspace conversation history was present but did not include "
+                "readable coverage details; it is not candidate-bound confirmation."
+            )
+        else:
+            lines.append(
+                "   - No workspace conversation-history evidence was supplied."
+            )
+
+        validation_status = validation.get("status")
+        if validation_status:
+            lines.append("")
+            lines.append(
+                f"Projection integrity status: {validation_status} "
+                "(does not accept or reject an engineering change)."
+            )
+        lines.append("")
+        lines.append(
+            "PECS does not decide which locality is correct; independently inspect "
+            "current source before editing."
+        )
+        return "\n".join(lines)
+
 
     def harden_projection(
         self,
@@ -533,7 +2516,17 @@ class ProjectionHardener:
                         ),
                         None,
                     )
-                    if accepted_candidate is not None:
+                    # A continuity-accepted file is only promoted to a PRIMARY
+                    # mutation target when it also carries CURRENT evidence
+                    # (active object / touched file / runtime interaction /
+                    # accepted continuity). Purely historical continuity must
+                    # not be force-promoted as the current owner.
+                    candidate_is_current = (
+                        accepted_candidate is not None
+                        and getattr(accepted_candidate, "evidence_type", "")
+                        not in {"historical_continuity"}
+                    )
+                    if accepted_candidate is not None and candidate_is_current:
                         if len(primary) < limits["primary_targets"]:
                             primary.append(accepted_candidate)
                         elif primary:
@@ -667,8 +2660,16 @@ class ProjectionHardener:
                 continue
 
             if evidence_type == "accepted_continuity":
+                # Runtime-confirmed accepted continuity is direct evidence.
                 proximity = 0
                 evidence_strength = 5
+            elif evidence_type == "historical_continuity":
+                # Historical continuity is NOT direct current evidence: it is a
+                # rankable historical signal only. It must not receive direct
+                # proximity or maximum strength, so current implementation
+                # evidence outranks it for mutation ownership.
+                proximity = 1
+                evidence_strength = 2
             else:
                 proximity = min(i // 4, 3)  # Rough proximity estimate
                 evidence_strength = 5 - (i // 3)  # Decay strength with distance
@@ -713,7 +2714,16 @@ class ProjectionHardener:
         self,
         continuity_signals: Mapping[str, object],
     ) -> List[Dict[str, Any]]:
-        """Inject accepted engineering locality anchors as bounded candidates."""
+        """Inject accepted engineering locality anchors as HISTORICAL evidence.
+
+        Continuity chains describe what was historically relevant/accepted.
+        They must not, by themselves, make a file a current mutation target:
+        a historical file only becomes a current candidate when current
+        topology/symbol/runtime evidence also supports it. Anchors are emitted
+        with ``evidence_type="historical_continuity"`` and ``is_active=False``
+        so they remain retrievable historical evidence while scoring below
+        current implementation evidence.
+        """
         candidates: List[Dict[str, Any]] = []
         accepted_scores_raw = continuity_signals.get("accepted_locality_scores", {})
         accepted_scores = accepted_scores_raw if isinstance(accepted_scores_raw, dict) else {}
@@ -723,12 +2733,15 @@ class ProjectionHardener:
                 continue
             if float(confidence or 0.0) < 0.60:
                 continue
+            # Historical continuity score is capped so it can inform ranking
+            # without dominating current implementation evidence.
+            historical_confidence = max(0.40, min(0.60, float(confidence or 0.0)))
             candidates.append(
                 {
                     "file": normalized,
-                    "evidence": "accepted_continuity",
-                    "base_confidence": max(0.65, min(0.98, float(confidence))),
-                    "is_active": True,
+                    "evidence": "historical_continuity",
+                    "base_confidence": historical_confidence,
+                    "is_active": False,
                 }
             )
         return candidates[:8]
@@ -1292,6 +3305,15 @@ class ProjectionExporter:
         for idx, file_path in enumerate(primary_targets):
             confidence_entry = hardener.last_confidence_by_path.get(file_path, {})
             confidence = float(confidence_entry.get("confidence", 0.0) or 0.0)
+            evidence_type = str(confidence_entry.get("evidence_type", "") or "")
+            # Evidence class: distinguish historical continuity from current
+            # implementation evidence. Historical files remain retrievable but
+            # are never presented as current implementation / mutation owners.
+            evidence_class = (
+                "historical"
+                if evidence_type == "historical_continuity"
+                else "current"
+            )
             symbol_info = adapter.resolve_symbol_authority(file_path=file_path, issue_query=issue_query)
             related = adapter.related_files_for(file_path=file_path, max_related=related_cap)
             chain = adapter.entrypoint_chain_for(file_path=file_path, max_depth=5)
@@ -1346,6 +3368,7 @@ class ProjectionExporter:
                 "probable_method": symbol_info.get("probable_method", ""),
                 "confidence": round(max(0.0, min(1.0, adjusted_confidence)), 3),
                 "authority_type": authority_type,
+                "evidence_class": evidence_class,
                 "evidence_tiers": {
                     "tier_0_static": round(float(tier_scores.get("tier_0_static", 0.0) or 0.0), 3),
                     "tier_1_runtime": round(float(tier_scores.get("tier_1_runtime", 0.0) or 0.0), 3),
@@ -1364,7 +3387,10 @@ class ProjectionExporter:
                 "related_files": related,
                 "entrypoint_chain": chain,
                 "expected_edit_scope": "method",
-                "safe_to_edit": authority_type in {"primary", "secondary"},
+                "safe_to_edit": (
+                    authority_type in {"primary", "secondary"}
+                    and evidence_class == "current"
+                ),
                 "do_not_edit": [".pecs/", "generated/", "legacy_runtime_adapter.py"],
                 "predicted_failure_mode": likely_failure_mode,
                 "search_expansion_allowed": search_expansion_allowed,
@@ -1374,7 +3400,7 @@ class ProjectionExporter:
                     "require_runtime_confirmation_before_breadth_expansion": True,
                     "expansion_level": expansion_level,
                 },
-                "last_verified": "runtime-confirmed",
+                "last_verified": "unverified",
             }
             targets.append(target)
 
@@ -1382,7 +3408,14 @@ class ProjectionExporter:
             if any(item.get("probable_file") == file_path for item in targets):
                 continue
             symbol_info = adapter.resolve_symbol_authority(file_path=file_path, issue_query=issue_query)
-            secondary_confidence = round(float(hardener.last_confidence_by_path.get(file_path, {}).get("confidence", 0.45) or 0.45), 3)
+            secondary_entry = hardener.last_confidence_by_path.get(file_path, {})
+            secondary_confidence = round(float(secondary_entry.get("confidence", 0.45) or 0.45), 3)
+            secondary_evidence_type = str(secondary_entry.get("evidence_type", "") or "")
+            secondary_evidence_class = (
+                "historical"
+                if secondary_evidence_type == "historical_continuity"
+                else "current"
+            )
             cluster_share = canonical_cluster_map.get(file_path, 0.0)
             continuity_emergence_bonus = 0.0
             if cluster_share > 0.0:
@@ -1411,6 +3444,7 @@ class ProjectionExporter:
                     "probable_method": symbol_info.get("probable_method", ""),
                     "confidence": target_confidence,
                     "authority_type": "secondary",
+                    "evidence_class": secondary_evidence_class,
                     "evidence_tiers": {
                         "tier_0_static": round(float((evidence_by_file.get(file_path, {}).get("tier_scores", {}) or {}).get("tier_0_static", 0.0) or 0.0), 3),
                         "tier_1_runtime": round(float((evidence_by_file.get(file_path, {}).get("tier_scores", {}) or {}).get("tier_1_runtime", 0.0) or 0.0), 3),
@@ -1422,7 +3456,7 @@ class ProjectionExporter:
                     "related_files": adapter.related_files_for(file_path=file_path, max_related=max(1, related_cap - 1)),
                     "entrypoint_chain": adapter.entrypoint_chain_for(file_path=file_path, max_depth=4),
                     "expected_edit_scope": "method",
-                    "safe_to_edit": True,
+                    "safe_to_edit": secondary_evidence_class == "current",
                     "do_not_edit": [".pecs/", "generated/", "legacy_runtime_adapter.py"],
                     "predicted_failure_mode": "topology_drift",
                     "search_expansion_allowed": False,
@@ -1432,7 +3466,7 @@ class ProjectionExporter:
                         "require_runtime_confirmation_before_breadth_expansion": True,
                         "expansion_level": "restricted",
                     },
-                    "last_verified": "runtime-confirmed",
+                    "last_verified": "unverified",
                 }
             )
 

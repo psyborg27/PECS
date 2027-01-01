@@ -51,3 +51,18 @@ The installer seeds a runtime registry at `~/.pecs/runtime_registry.json` with c
 5. `modes`
 
 See [installation.md](installation.md) for bootstrap and rebind behavior.
+
+## Candidate projection context
+
+The shared query pipeline passes the in-memory workspace registry to the
+Navigation Builder. A candidate receives registry membership only when its
+exact graph `node_id` is present in the registry's node index and entry.
+Projected entries are bounded summaries with the registry hash and build
+metadata; their evidence flags and counts describe the registry entry, not
+independent evidence about a method or runtime execution.
+
+Registry context is non-ranking metadata. It does not add correlation
+contributions, change candidate ordering, or inherit file/module membership
+to a class or method. A missing registry is reported as unavailable, and an
+available registry with no exact match is reported as no matching membership;
+neither state is negative evidence.

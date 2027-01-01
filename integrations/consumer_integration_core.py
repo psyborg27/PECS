@@ -12,6 +12,7 @@ from .pecs_lite_runtime_adapter import PECSLiteRuntimeAdapter
 
 CANONICAL_CONSUMER_RESPONSE_SCHEMA = "pecs.consumer_response_contract.v1"
 SUPPORTED_CONSUMERS = ("continue", "copilot", "commandcode", "kimi")
+MAX_EXTERNAL_CONSULTATIONS = 3
 
 _CANONICAL_CONTRACT_KEYS = {
     "schema",
@@ -116,6 +117,93 @@ class CanonicalConsumerContract:
         }
 
 
+def _projection_quality(projection: Mapping[str, Any]) -> tuple:
+    """Rank a projection by read-only integrity, not by an acceptance verdict."""
+    validation = projection.get("pecs_context_validation", {}) or {}
+    status = str(validation.get("status") or projection.get("status") or "failed")
+    evidence = validation.get("evidence_validation", {}) or {}
+    passed = len(evidence.get("integrity_pass", []) or [])
+    unknown = len(evidence.get("integrity_unknown", []) or [])
+    failed = len(evidence.get("integrity_fail", []) or [])
+    confidence = float(projection.get("validated_confidence", 0.0) or 0.0)
+    if confidence <= 0.0:
+        confidence = float(
+            (projection.get("pecs_lite_status") or {}).get("authority_confidence", 0.0) or 0.0
+        )
+    targets = len(projection.get("runtime_targets", []) or [])
+    status_rank = {"success": 2, "partial": 1, "failed": 0}.get(status, 0)
+    return (status_rank, passed, -failed, unknown, confidence, targets)
+
+
+def projection_is_advisory(projection: Mapping[str, Any]) -> bool:
+    """True when the projection is a usable advisory result (integrity-valid).
+
+    PECS never certifies behavioural ownership; delivery is based on read-only
+    integrity, not on an accepted/rejected authority verdict.
+    """
+    validation = projection.get("pecs_context_validation", {}) or {}
+    status = str(validation.get("status") or projection.get("status") or "failed")
+    return bool(projection.get("runtime_targets")) and status in {"success", "partial"}
+
+
+def run_external_consultations(
+    consult: Any,
+    query: str,
+    **consultation_kwargs: Any,
+) -> Dict[str, Any]:
+    """Issue exactly one PECS consultation for the consumer request.
+
+    Bounded recovery is owned by the PECS validation controller and is
+    integrity-only. The consumer no longer repeats or reformulates a valid
+    natural-language query merely because optional authority evidence is absent.
+    """
+    original_query = str(query or "")
+    projection = dict(consult(query=original_query, **consultation_kwargs) or {})
+    validation = projection.get("pecs_context_validation", {}) or {}
+    quality = _projection_quality(projection)
+    attempts = [{
+        "attempt": 1,
+        "query": original_query,
+        "status": str(validation.get("status") or ""),
+        "integrity_valid": bool(
+            (validation.get("evidence_validation") or {}).get("projection_integrity_valid")
+        ),
+        "confidence": quality[4],
+        "quality": list(quality),
+        "internal_run_count": len(validation.get("runs", []) or []),
+        "internal_runs": [run.get("attempt", "") for run in validation.get("runs", []) or []],
+    }]
+    workspace_root = consultation_kwargs.get("workspace_root")
+    if workspace_root:
+        emit_runtime_event(
+            subsystem="DOWNSTREAM",
+            event="external_pecs_consultation_attempt",
+            payload={
+                "query_source": consultation_kwargs.get("query_source", "unknown"),
+                "external_attempt": 1,
+                "external_max_attempts": MAX_EXTERNAL_CONSULTATIONS,
+                "query": original_query,
+                "status": attempts[-1]["status"],
+                "integrity_valid": attempts[-1]["integrity_valid"],
+                "confidence": quality[4],
+                "internal_runs": attempts[-1]["internal_runs"],
+            },
+            workspace_root=Path(workspace_root),
+        )
+    projection["external_consultation"] = {
+        "loop_kind": "consumer_to_pecs",
+        "max_consultations": MAX_EXTERNAL_CONSULTATIONS,
+        "consultation_count": 1,
+        "selected_attempt": 1,
+        "original_query": original_query,
+        "attempts": [{
+            key: value for key, value in attempts[0].items()
+            if key not in {"query", "status"}
+        } | {"query_ref": "canonical_query.original_query"}],
+    }
+    return projection
+
+
 @dataclass
 class ConsumerIntegrationModel:
     consumer: str
@@ -160,8 +248,8 @@ class ConsumerIntegrationModel:
         workspace_root = self._resolved_workspace_root()
         policy = ConsumerIntegrationConfig.load(workspace_root)
         enabled = policy.enabled_for(self.consumer)
-        query = str(object_id or "").strip()
-        consultation_appropriate = enabled and bool(query)
+        query = str(object_id or "")
+        consultation_appropriate = enabled and bool(query.strip())
 
         continuity_context = self.topology_retriever.build_minimal_context(object_id)
 
@@ -186,9 +274,10 @@ class ConsumerIntegrationModel:
 
         if consultation_appropriate:
             query_issued = True
-            projection = PECSLiteRuntimeAdapter.build_projection_safe(
-                workspace_root=str(workspace_root),
+            projection = run_external_consultations(
+                PECSLiteRuntimeAdapter.build_projection_safe,
                 query=query,
+                workspace_root=str(workspace_root),
                 model_name=model_name,
                 model_source=model_source,
                 context_window=context_window,
@@ -204,15 +293,13 @@ class ConsumerIntegrationModel:
                 query_source=self.consumer,
             )
             response_received = True
-            used = not str(projection.get("schema", "")).startswith(
-                "pecs_lite.runtime_projection.error"
-            )
+            used = projection_is_advisory(projection)
             if used:
-                reasoning = "projection delivered and accepted as advisory evidence"
+                reasoning = "integrity-valid locality delivered as advisory evidence"
             else:
                 fallback_context = continuity_context
-                reasoning = "projection unavailable; fallback continuity context used"
-        elif enabled and not query:
+                reasoning = "projection not integrity-valid; candidates are advisory diagnostics only"
+        elif enabled and not query.strip():
             reasoning = "consultation skipped: empty query"
 
         consultation = self._build_consultation_report(
@@ -270,6 +357,9 @@ class ConsumerIntegrationModel:
                 "response_received": response_received,
                 "used": used,
                 "reasoning": reasoning,
+                "external_consultation": projection.get(
+                    "external_consultation", {}
+                ),
                 "contract_schema": CANONICAL_CONSUMER_RESPONSE_SCHEMA,
             },
             workspace_root=workspace_root,

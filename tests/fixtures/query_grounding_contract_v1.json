@@ -1,0 +1,31 @@
+{
+  "schema": "pecs.query-grounding-contract.v1",
+  "purpose": "Diagnostic input only; excluded from retrieval evidence, continuity authority, and runtime artifacts.",
+  "cases": [
+    {
+      "id": "positive-distinctive-symbol",
+      "query": "The HighlightNavigationRail appears in the wrong place after changing a selection.",
+      "kind": "positive"
+    },
+    {
+      "id": "positive-distinctive-behavior",
+      "query": "Clicking the floating L-shaped side control reaches the document instead of the control.",
+      "kind": "positive"
+    },
+    {
+      "id": "positive-strong-relationship",
+      "query": "After changing an annotation or highlight selection, the navigator appears in the wrong toolbar region.",
+      "kind": "positive"
+    },
+    {
+      "id": "negative-generic-collision",
+      "query": "Add a Kubernetes cluster autoscaler policy for GPU workloads across multiple cloud regions.",
+      "kind": "negative"
+    },
+    {
+      "id": "negative-unrelated-control",
+      "query": "Model the chlorophyll electron transport chain in a plant cell.",
+      "kind": "negative"
+    }
+  ]
+}

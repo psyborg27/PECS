@@ -16,7 +16,30 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from pecs_pro.secure_fs import ensure_private_dir, restrict_new_file
+
 logger = logging.getLogger(__name__)
+
+
+def validate_workspace_write_target(workspace_root: Path, target: Path) -> Path:
+    """Return *target* resolved, refusing symlinks and workspace escapes.
+
+    Installers write into a caller-supplied repository. A repository can contain
+    symlinks, so a managed target must never follow one or resolve outside the
+    workspace root.
+    """
+    root = Path(workspace_root).resolve()
+    candidate = Path(target)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {candidate}")
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"Target escapes workspace: {candidate}") from exc
+    return resolved
 
 
 class WorkspaceAssetsManager:
@@ -114,8 +137,12 @@ class WorkspaceAssetsManager:
                     f"Phase 4: Verification {'passed' if verification['valid'] else 'failed'}"
                 )
 
-            result["status"] = "success"
-            logger.info("Asset installation completed successfully")
+            verification_failed = verify and not result.get("verification", {}).get("valid", False)
+            result["status"] = "failed" if verification_failed else "success"
+            if verification_failed:
+                logger.error("Asset installation completed with verification failures")
+            else:
+                logger.info("Asset installation completed successfully")
 
         except Exception as e:
             result["status"] = "failed"
@@ -130,15 +157,14 @@ class WorkspaceAssetsManager:
         if not self.workspace_root.exists():
             raise FileNotFoundError(f"Workspace does not exist: {self.workspace_root}")
 
-        # Ensure we're not installing into PECS repository itself
-        try:
-            if (self.workspace_root / "pecs_pro.egg-info").exists():
-                raise ValueError(
-                    "Cannot install into PECS-PRO repository itself. "
-                    "PECS-PRO must remain external to target workspace."
-                )
-        except Exception:
-            pass
+        # Ensure we're not installing into PECS repository itself. Do not wrap
+        # this guard in a broad catch: swallowing its ValueError would allow
+        # deployment to overwrite PECS's own source and workspace assets.
+        if (self.workspace_root / "pecs_pro.egg-info").exists():
+            raise ValueError(
+                "Cannot install into PECS-PRO repository itself. "
+                "PECS-PRO must remain external to target workspace."
+            )
 
         logger.debug(f"Validation passed for workspace: {self.workspace_root}")
 
@@ -146,32 +172,41 @@ class WorkspaceAssetsManager:
         """Backup existing configuration files before modification."""
         backups = {}
 
-        if not upgrade:
-            return backups
-
         backup_dir = self.workspace_root / ".pecs" / "backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-
+        # Existing overwrite targets need backups even on first install.
+        # An upgrade can also replace managed sections inside merge targets.
         files_to_backup = [
-            ".github/copilot-instructions.md",
-            ".continue/config.yaml",
-            ".vscode/tasks.json",
-            ".vscode/settings.json",
-            ".pecs/PECS_CONSUMER_PROTOCOL.md",
-            ".kimi/instructions.md",
-            ".commandcode/instructions.md",
+            asset["target"]
+            for asset in self.manifest.get("assets", [])
+            if asset.get("target") and (
+                asset.get("merge_strategy", "overwrite") == "overwrite"
+                or (upgrade and asset.get("merge_strategy") not in {
+                    "create_if_missing", "preserve_existing",
+                })
+            )
         ]
 
-        for file_path in files_to_backup:
+        existing_files = []
+        for file_path in dict.fromkeys(files_to_backup):
             source = self.workspace_root / file_path
+            validate_workspace_write_target(self.workspace_root, source)
             if source.exists():
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                backup_name = f"{file_path.replace('/', '_')}__{timestamp}.bak"
-                backup_target = backup_dir / backup_name
-                backup_target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, backup_target)
-                backups[file_path] = str(backup_target)
-                logger.info(f"Backed up {file_path} to {backup_target}")
+                existing_files.append(file_path)
+        if existing_files:
+            ensure_private_dir(backup_dir)
+
+        for file_path in existing_files:
+            source = self.workspace_root / file_path
+            validate_workspace_write_target(self.workspace_root, source)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            backup_name = f"{file_path.replace('/', '_')}__{timestamp}.bak"
+            backup_target = backup_dir / backup_name
+            validate_workspace_write_target(self.workspace_root, backup_target)
+            backup_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, backup_target)
+            restrict_new_file(backup_target)
+            backups[file_path] = str(backup_target)
+            logger.info(f"Backed up {file_path} to {backup_target}")
 
         return backups
 
@@ -194,6 +229,7 @@ class WorkspaceAssetsManager:
 
                 source = self.assets_dir / source_file
                 target = self.workspace_root / target_path
+                validate_workspace_write_target(self.workspace_root, target)
                 merge_options = asset.get("merge_options", {})
 
                 if not source.exists():
@@ -236,6 +272,7 @@ class WorkspaceAssetsManager:
         merge_options: Dict[str, Any],
     ) -> None:
         """Apply merge strategy for asset deployment."""
+        validate_workspace_write_target(self.workspace_root, target)
         if strategy == "overwrite":
             shutil.copy2(source, target)
 
@@ -342,18 +379,67 @@ class WorkspaceAssetsManager:
             return (self._PECS_MARKER_BEGIN_YAML, self._PECS_MARKER_END_YAML)
         return (self._PECS_MARKER_BEGIN, self._PECS_MARKER_END)
 
+    @staticmethod
+    def _migrate_legacy_protocol_query(target_content: str) -> str:
+        """Replace the previously shipped raw-prompt rules, preserving custom text."""
+        legacy_query = (
+            'pecs consult . \\\n'
+            '    --query "<complete original user prompt>" \\\n'
+            '    --source <consumer> \\\n'
+            '    --profile <profile>\n'
+        )
+        current_query = (
+            'pecs consult . \\\n'
+            '    --query "<concise task-specific locality question>" \\\n'
+            '    --source <consumer> \\\n'
+            '    --profile <profile> \\\n'
+            '    --response-view locality_card.v3\n'
+        )
+        legacy_rule = """The `<complete original user prompt>` is the user's request **exactly as
+received**. Do not:
+
+- summarize it
+- rewrite it
+- shorten it
+- extract keywords from it
+- build a search query from it
+
+PECS is responsible for interpreting the request, constructing its retrieval
+strategy, identifying relevant workspace objects, and generating the workspace
+projection."""
+        current_rule = """Construct a concise locality question from the task, established project
+context, and concrete behavior to locate. Preserve distinctive symptom wording
+for history lookup. Keep the original conversation in its source history. The
+consumer-authored query is discovery input and cannot establish user reactions."""
+        legacy_rationale = """## Why the original prompt must remain unchanged
+
+PECS performs its own interpretation, decomposition, and retrieval planning.
+Pre-processing the prompt removes information required for accurate workspace
+projection. The consumer's responsibility is only to forward the user's request
+unchanged."""
+        current_rationale = """## How to scope a locality question
+
+Describe the operation and expected behavior. When working in a nested source
+scope, pass its path as `source_workspace_root` to the parent MCP service.
+Parent conversation history remains separately attributed."""
+        return (
+            target_content.replace(legacy_query, current_query, 1)
+            .replace(legacy_rule, current_rule, 1)
+            .replace(legacy_rationale, current_rationale, 1)
+        )
+
     def _replace_marker_block(
         self,
         asset_id: str,
         source: Path,
         target: Path,
     ) -> None:
-        """Delete everything between PECS INSTRUCTIONS markers and regenerate
-        from the source template.
+        """Regenerate the PECS INSTRUCTIONS block from the source template.
 
         If the target file does not exist, it is created from the source.
-        If the markers are not found in the target, the source is written as-is
-        (complete replacement).
+        If neither marker is found in an existing target, append the managed
+        source block without replacing user content. A partial or malformed
+        marker pair is an error.
         Content outside the markers is preserved unchanged.
         """
         source_content = source.read_text(encoding="utf-8")
@@ -363,32 +449,45 @@ class WorkspaceAssetsManager:
             target.write_text(source_content, encoding="utf-8")
             return
 
-        target_content = target.read_text(encoding="utf-8")
-        begin_idx = target_content.find(begin_marker)
-        end_idx = target_content.find(end_marker)
-
-        if begin_idx < 0 or end_idx < 0:
-            # No markers found — write source as-is (complete replacement)
-            target.write_text(source_content, encoding="utf-8")
-            return
-
-        end_idx += len(end_marker)
-
-        # Extract only the content between markers from the source
         source_begin = source_content.find(begin_marker)
         source_end = source_content.find(end_marker)
-        if source_begin < 0 or source_end < 0:
+        if source_begin < 0 or source_end < source_begin:
             raise ValueError(
                 f"Asset source {source} is missing required PECS markers "
                 f"({begin_marker} / {end_marker})"
             )
         source_end += len(end_marker)
+        source_block = source_content[source_begin:source_end]
+
+        target_content = target.read_text(encoding="utf-8")
+        if asset_id == "pecs_consumer_protocol":
+            target_content = self._migrate_legacy_protocol_query(target_content)
+        begin_idx = target_content.find(begin_marker)
+        end_idx = target_content.find(end_marker)
+
+        if begin_idx < 0 and end_idx < 0:
+            separator = "" if not target_content else (
+                "\n" if target_content.endswith("\n") else "\n\n"
+            )
+            target.write_text(
+                target_content + separator + source_block + "\n",
+                encoding="utf-8",
+            )
+            return
+
+        if begin_idx < 0 or end_idx < begin_idx:
+            raise ValueError(
+                f"Target {target} has an incomplete or malformed PECS marker pair "
+                f"({begin_marker} / {end_marker})"
+            )
+
+        end_idx += len(end_marker)
 
         # Delete everything between markers in target, insert new block
         before = target_content[:begin_idx]
         after = target_content[end_idx:]
         target.write_text(
-            before + source_content[source_begin:source_end] + after,
+            before + source_block + after,
             encoding="utf-8",
         )
 
@@ -432,8 +531,27 @@ class WorkspaceAssetsManager:
                 f"merge_yaml requires at least one key_path for asset {asset_id}"
             )
 
-        target_lines = target.read_text(encoding="utf-8").splitlines()
         source_lines = source_content.splitlines()
+        target_lines = target.read_text(encoding="utf-8").splitlines()
+        if not merge_options.get("create_if_missing_top_level", False):
+            for key_path in key_paths:
+                key_name = str(key_path).split(".")[-1]
+                source_block = self._extract_yaml_block(source_lines, key_name)
+                if (
+                    source_block is not None
+                    and self._extract_yaml_block(target_lines, key_name) is None
+                ):
+                    raise ValueError(
+                        f"Key path '{key_path}' missing in target for asset {asset_id}"
+                    )
+
+        if (
+            self._PECS_MARKER_BEGIN_YAML in source_content
+            or self._PECS_MARKER_END_YAML in source_content
+        ):
+            self._replace_marker_block(asset_id, source, target)
+
+        target_lines = target.read_text(encoding="utf-8").splitlines()
         merged_lines = list(target_lines)
 
         for key_path in key_paths:
@@ -713,10 +831,13 @@ class WorkspaceAssetsManager:
         orphaned_files = self._find_orphaned_files(manifest_targets)
         result["orphaned_files"] = orphaned_files
         result["summary"]["orphaned"] = len(orphaned_files)
-        if orphaned_files:
-            result["warnings"].append(
-                f"Found orphaned workspace files: {len(orphaned_files)}"
-            )
+        result["orphan_detection"] = {
+            "state": "not_assessed",
+            "reason": (
+                "The asset manifest does not track prior PECS-owned paths; "
+                "unlisted workspace files cannot safely be classified as orphaned."
+            ),
+        }
 
         verification_config = self.manifest.get("verification", {})
         required_daemon_files = verification_config.get("required_daemon_files", [])
@@ -897,15 +1018,15 @@ class WorkspaceAssetsManager:
         return digest.hexdigest()
 
     def _find_orphaned_files(self, manifest_targets: set) -> List[str]:
-        orphans = []
-        for path in self.workspace_root.rglob("*"):
-            if path.is_file():
-                relative = str(path.relative_to(self.workspace_root))
-                if relative.startswith(".git"):
-                    continue
-                if relative not in manifest_targets:
-                    orphans.append(relative)
-        return sorted(orphans)
+        """Return only files provably orphaned from a tracked ownership ledger.
+
+        The current manifest describes installed targets but does not record the
+        prior PECS-managed target set. A full workspace walk would therefore
+        mislabel user code, build outputs, and project data as PECS orphans.
+        Until an ownership receipt is available, report no orphaned paths and
+        expose the verification state as not assessed.
+        """
+        return []
 
     def _verify_install_root_references(self, result: Dict[str, Any]) -> None:
         """Verify workspace asset references point to the current PECS install root."""

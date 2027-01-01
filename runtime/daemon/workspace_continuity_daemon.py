@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -27,12 +28,28 @@ from topology.locality_traversal import LocalityTraversal
 from topology.runtime_edge_reinforcement import RuntimeEdgeReinforcement
 from topology.topology_edge_weights import edge_weight
 from ..session.workspace_runtime_session import WorkspaceRuntimeSession
+from ..workspace.source_symbol_index import (
+    SOURCE_SYMBOL_INDEX_FILENAME,
+    SourceSymbolIndex,
+)
+from ..workspace.workspace_scanner import scan_workspace_source_files
 from execution_graph.builders.workspace_graph_builder import WorkspaceGraphBuilder
 from execution_graph.graph.workspace_graph import Graph
 from validation.workspace_graph_validator import WorkspaceGraphValidator
 from workspace_registry.builders.workspace_registry_builder import WorkspaceRegistryBuilder
 from validation.workspace_registry_validator import WorkspaceRegistryValidator
 from evidence_correlation.engines.evidence_correlator import EvidenceCorrelator
+from pecs_pro.artifact_provenance import (
+    currentness_status,
+    producer_identity,
+    publish_currentness,
+    write_json_atomically,
+)
+from pecs_pro.daemon_authority import WorkspaceAuthority
+from pecs_pro.interprocess_lock import LockTimeoutError, history_lock
+from pecs_pro.secure_fs import atomic_write_text, ensure_private_dir, private_open
+from integrations.edit_journal import append_edit_event, build_edit_event
+from runtime.workspace.static_workspace_graph import build_static_workspace_graph_data
 
 # Keep watchdog imports at module scope so nested handlers can always resolve.
 try:
@@ -43,6 +60,11 @@ except ImportError:
     Observer = None
 
 LOG = logging.getLogger(__name__)
+
+# Capture the implementation identity when this process imports the daemon.
+# Recomputing it from disk during each health check could let an old process
+# report the identity of files replaced underneath it during an upgrade.
+DAEMON_BUILD_IDENTITY = producer_identity(Path(__file__).resolve().parents[2])
 
 HARD_EXCLUDED_DIRS = {
     ".pecs",
@@ -61,6 +83,47 @@ HARD_EXCLUDED_DIRS = {
     "dist",
     "build",
 }
+
+# Local working-data directories that are outside the authoritative runtime
+# topology.  These hold PECS/IDE/agent scratch, caches, and virtual
+# environments.  They are declared local working data in the workspace
+# ``.gitignore``, are never imported by runtime entrypoints, and therefore
+# cannot affect source discovery or topology relationships.  Kept separate
+# from ``HARD_EXCLUDED_DIRS`` so the exclusion stays explicit and auditable,
+# and so ``tests``/``impl``/``src`` and other hidden directories are NOT
+# globally excluded.
+WORKING_DATA_DIRS = {
+    ".commandcode",
+    ".continue",
+    ".codex",
+    ".cursor",
+    ".kimi",
+    ".vscode",
+    ".venv",
+    ".idea",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+
+# Cap for content hashing in change identity; larger files use (mtime, size).
+IDENTITY_HASH_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _is_working_data_part(part: str) -> bool:
+    """Return True for a local working-data path segment.
+
+    ``.tmp`` and its typed variants (``.tmp_home``, ``.tmp_pycache`` …) are
+    matched by an explicit prefix so transient working data is excluded without
+    excluding legitimate dot-directories (e.g. ``.github``).
+    """
+    return (
+        part in WORKING_DATA_DIRS
+        or part == ".tmp"
+        or part.startswith(".tmp_")
+        or part.startswith(".tmp-")
+    )
+
 
 ENTRYPOINT_CANDIDATES = (
     "main_app.py",
@@ -93,10 +156,39 @@ class WorkspaceContinuityDaemon:
     watch_pattern: str = "*.py"
     artifact_dir_name: str = ".pecs"
     monitor_recursive: bool = True
+    change_debounce_seconds: float = 2.0
+    change_retry_backoff_cap_seconds: float = 300.0
 
     artifact_dir: Path = field(init=False)
     observer: Optional[object] = field(default=None, init=False)
     current_changes: Set[Path] = field(default_factory=set, init=False)
+    _pending_source_directories: Set[Path] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
+    _change_timestamps: Dict[Path, Tuple[str, str]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _change_lock: object = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+    _pending_change_since: Optional[float] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _change_signatures: Dict[str, Dict[str, object]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _prior_reachable_rel: Set[str] = field(
+        default_factory=set, init=False, repr=False, compare=False
+    )
+    _consecutive_change_failures: int = field(
+        default=0, init=False, repr=False, compare=False
+    )
+    _change_retry_not_before: Optional[float] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _last_change_backoff_seconds: float = field(
+        default=0.0, init=False, repr=False, compare=False
+    )
     dump_workspace_graph: bool = False
     dump_workspace_registry: bool = False
     pid_file_name: str = "daemon.pid"
@@ -124,15 +216,22 @@ class WorkspaceContinuityDaemon:
     _last_continuity_refresh_timestamp: Optional[float] = field(default=None, init=False)
     _last_continuity_refresh_status: str = field(default="", init=False)
     _cycle_lock_owned: bool = field(default=False, init=False)
+    _workspace_authority: Optional[WorkspaceAuthority] = field(default=None, init=False)
     _recent_python_changes: Deque[str] = field(
         default_factory=lambda: deque(maxlen=80), init=False
     )
     _last_changed_python_files: List[str] = field(default_factory=list, init=False)
+    source_symbol_index: SourceSymbolIndex = field(init=False, repr=False)
+    _source_symbol_index_ready: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.workspace_root = self.workspace_root.resolve()
         self.artifact_dir = self.workspace_root / self.artifact_dir_name
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
+        (
+            self.source_symbol_index,
+            self._source_symbol_index_ready,
+        ) = self._load_source_symbol_index()
         self.runtime_telemetry = RuntimeTelemetryEmitter(self.workspace_root)
         self._init_observability()
         self.runtime_activation_logger = RuntimeActivationLogger(self.artifact_dir)
@@ -156,7 +255,16 @@ class WorkspaceContinuityDaemon:
         self.workspace_registry_validator = WorkspaceRegistryValidator()
         self.evidence_correlator: Optional[EvidenceCorrelator] = None
         self.runtime_snapshot_dir = self.artifact_dir / "runtime_topology_snapshots"
-        self.runtime_snapshot_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.runtime_snapshot_dir)
+        # Explicit producer refreshes construct the daemon without entering
+        # start().  Chat-derived continuity must be available in that path too.
+        self._chat_history_path = self.workspace_root / ".pecs" / "ai_chat_history.json"
+        self._ensure_chat_history_file()
+        self._last_chat_history_mtime = (
+            self._chat_history_path.stat().st_mtime
+            if self._chat_history_path.exists()
+            else None
+        )
 
         if not self.workspace_root.exists():
             raise FileNotFoundError(
@@ -167,9 +275,13 @@ class WorkspaceContinuityDaemon:
             str(self.workspace_root).encode("utf-8")
         ).hexdigest()
 
+        # Seed last-processed source identities from the previous daemon_state
+        # so a restart does not re-apply a rebuild for an unchanged source.
+        self._seed_change_identities()
+
     def _init_observability(self) -> None:
         self.log_dir = self.artifact_dir / "logs"
-        self.log_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.log_dir)
         self.activity_log_path = self.log_dir / "daemon_activity.log"
         self.continuity_log_path = self.log_dir / "continuity_sync.log"
         self.error_log_path = self.log_dir / "daemon_errors.log"
@@ -235,7 +347,7 @@ class WorkspaceContinuityDaemon:
         }
         try:
             self._rotate_log(path)
-            with path.open("a", encoding="utf-8") as handle:
+            with private_open(path, "a") as handle:
                 handle.write(json.dumps(payload_with_metadata, ensure_ascii=False) + "\n")
         except OSError:
             pass
@@ -273,14 +385,11 @@ class WorkspaceContinuityDaemon:
                 "Install it with `pip3 install watchdog`."
             )
 
+        if not self._acquire_workspace_authority("daemon"):
+            LOG.info("PECS daemon authority already held for %s", self.workspace_root)
+            return
         self._start_timestamp = time.time()
         self._write_pid_file()
-
-        self._chat_history_path = self.workspace_root / ".pecs" / "ai_chat_history.json"
-        self._ensure_chat_history_file()
-        self._last_chat_history_mtime = None
-        if self._chat_history_path.exists():
-            self._last_chat_history_mtime = self._chat_history_path.stat().st_mtime
 
         if self._should_full_scan():
             self._clean_core_artifacts()
@@ -301,6 +410,11 @@ class WorkspaceContinuityDaemon:
                 reason="daemon startup full scan or topology bootstrap",
             )
 
+        self._run_cycle_locked(
+            cycle_name="source_symbol_index_refresh",
+            operation=self._rebuild_source_symbol_index,
+        )
+
         self._append_system_chat_event(
             event_type="daemon_started",
             message="PECS daemon started",
@@ -320,6 +434,9 @@ class WorkspaceContinuityDaemon:
                 self.daemon = daemon
 
             def on_created(self, event):
+                if event.is_directory:
+                    self.daemon._record_source_directory_change(Path(event.src_path))
+                    return
                 self._handle(event)
 
             def on_modified(self, event):
@@ -327,21 +444,28 @@ class WorkspaceContinuityDaemon:
 
             def on_moved(self, event):
                 if event.is_directory:
+                    self.daemon._record_source_directory_change(Path(event.src_path))
+                    self.daemon._record_source_directory_change(Path(event.dest_path))
                     return
-                self._handle(event)
+                self._handle_path(event.src_path)
+                self._handle_path(event.dest_path)
 
             def on_deleted(self, event):
                 if event.is_directory:
+                    self.daemon._record_source_directory_change(Path(event.src_path))
                     return
                 self._handle(event)
 
             def _handle(self, event) -> None:
                 if event.is_directory:
                     return
-
                 path = Path(
                     event.dest_path if hasattr(event, "dest_path") else event.src_path
                 )
+                self._handle_path(path)
+
+            def _handle_path(self, path) -> None:
+                path = Path(path)
                 if self.daemon._is_monitored_file(path):
                     self.daemon._record_change(path)
 
@@ -372,6 +496,7 @@ class WorkspaceContinuityDaemon:
         try:
             while True:
                 self._poll_chat_history()
+                self._drain_pending_changes()
                 time.sleep(1.0)
         except KeyboardInterrupt:
             LOG.info("PECS daemon interrupted, stopping")
@@ -380,6 +505,7 @@ class WorkspaceContinuityDaemon:
             observer.join()
             self._release_cycle_lock()
             self._remove_pid_file()
+            self._release_workspace_authority()
 
     def stop(self) -> None:
         if self.observer is not None:
@@ -392,6 +518,7 @@ class WorkspaceContinuityDaemon:
     def _should_full_scan(self) -> bool:
         compact_bundle = self.artifact_dir / "compact_bundle.json"
         locality_index = self.artifact_dir / "locality_index.json"
+        daemon_state_path = self.artifact_dir / "daemon_state.json"
 
         for path in [compact_bundle, locality_index]:
             if not path.exists():
@@ -409,6 +536,36 @@ class WorkspaceContinuityDaemon:
                     return True
 
             if path.name == "locality_index.json" and len(data) == 0:
+                return True
+
+        try:
+            daemon_state = json.loads(daemon_state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+
+        expected_entrypoints = [
+            str(path.relative_to(self.workspace_root))
+            for path in self._discover_entrypoints()
+        ]
+        if daemon_state.get("entrypoints") != expected_entrypoints:
+            return True
+
+        source_signatures = daemon_state.get("source_signatures")
+        if not isinstance(source_signatures, dict):
+            return True
+
+        for relative_path, signature in source_signatures.items():
+            source_path = (self.workspace_root / relative_path).resolve()
+            if not source_path.exists() or not source_path.is_file():
+                return True
+            try:
+                stat = source_path.stat()
+            except OSError:
+                return True
+            if signature != {
+                "mtime_ns": stat.st_mtime_ns,
+                "size": stat.st_size,
+            }:
                 return True
 
         return False
@@ -430,7 +587,14 @@ class WorkspaceContinuityDaemon:
 
     def _record_change(self, file_path: Path) -> None:
         file_path = file_path.resolve()
-        self.current_changes.add(file_path)
+        with self._change_lock:
+            self.current_changes.add(file_path)
+            self._pending_change_since = time.monotonic()
+            observed_at = self._current_iso_ts()
+            first_seen, _last_seen = self._change_timestamps.get(
+                file_path, (observed_at, observed_at)
+            )
+            self._change_timestamps[file_path] = (first_seen, observed_at)
         try:
             self._log_activity(
                 "file_change_detected",
@@ -443,7 +607,17 @@ class WorkspaceContinuityDaemon:
             )
         except Exception:
             pass
-        self._process_changes()
+        # Do not rebuild inline on the watcher thread.  Changes are coalesced and
+        # drained by the monitor loop once the quiet window elapses; events that
+        # arrive during a rebuild remain queued and are processed next cycle.
+
+    def _record_source_directory_change(self, path: Path) -> None:
+        path = path.resolve()
+        if self._is_hard_excluded(path):
+            return
+        with self._change_lock:
+            self._pending_source_directories.add(path)
+            self._pending_change_since = time.monotonic()
 
     def _process_changes(self) -> None:
         self._run_cycle_locked(
@@ -452,11 +626,13 @@ class WorkspaceContinuityDaemon:
         )
 
     def _process_changes_unlocked(self) -> None:
-        if not self.current_changes:
-            return
-
-        changed_files = sorted(self.current_changes)
-        self.current_changes.clear()
+        with self._change_lock:
+            if not self.current_changes and not self._pending_source_directories:
+                return
+            changed_files = sorted(self.current_changes)
+            changed_directories = sorted(self._pending_source_directories)
+            self.current_changes.clear()
+            self._pending_source_directories.clear()
 
         try:
             if self._chat_history_path in changed_files:
@@ -465,15 +641,59 @@ class WorkspaceContinuityDaemon:
             if self.runtime_activation_logger.event_path in changed_files:
                 self._on_activation_update()
 
-            python_changed_files = [p for p in changed_files if p.suffix == ".py"]
+            if changed_directories:
+                self._update_source_directory_index(changed_directories)
+
+            python_changed_files = [
+                p for p in changed_files if p.suffix.lower() in {".py", ".pyw"}
+            ]
             if not python_changed_files:
+                for path in changed_files:
+                    self._change_timestamps.pop(path, None)
                 return
 
-            self._record_python_change_intent(python_changed_files)
+            self._update_source_symbol_index(python_changed_files)
+            significant_files = self._filter_significant_changes(python_changed_files)
+            significant_keys = {
+                self._relative_key(path) for path in significant_files
+            }
+            journal_only_files = [
+                path for path in python_changed_files
+                if self._relative_key(path) not in significant_keys
+            ]
+            if journal_only_files:
+                # Preserve source revisions independently from runtime topology.
+                # These files do not trigger a graph refresh, but their edits
+                # remain available as historical evidence.
+                self._record_processed_change_identities(
+                    journal_only_files,
+                    baseline_exclude_files=python_changed_files,
+                )
+            if not significant_files:
+                for path in python_changed_files:
+                    self._change_timestamps.pop(path, None)
+                self._log_activity(
+                    "file_change_ignored",
+                    {
+                        "reason": "duplicate_or_topology_irrelevant",
+                        "paths": [
+                            self._relative_key(path)
+                            for path in python_changed_files
+                        ][:16],
+                    },
+                )
+                return
+
+            self._record_python_change_intent(significant_files)
 
             # Rebuild from runtime topology roots (entrypoints), not filesystem-wide inventory.
-            self._rebuild_runtime_topology(changed_files=python_changed_files)
+            self._rebuild_runtime_topology(changed_files=significant_files)
         except Exception as exc:
+            # Retain the changed files so a transient failure is retried rather
+            # than losing a legitimate source change.
+            with self._change_lock:
+                for path in changed_files:
+                    self.current_changes.add(path)
             self._log_error(
                 "incremental_sync_failed",
                 {
@@ -510,10 +730,386 @@ class WorkspaceContinuityDaemon:
             self._last_changed_python_files
         )
 
+    # ------------------------------------------------------------------
+    # Change coalescing and duplicate suppression
+    # ------------------------------------------------------------------
+
+    def _seed_change_identities(self) -> None:
+        """Seed last-processed identities from the previous daemon_state.
+
+        Only runtime-reachable sources are persisted there, so a restart does
+        not re-apply a rebuild for an unchanged reachable source.
+        """
+        state_path = self.artifact_dir / "daemon_state.json"
+        if not state_path.exists():
+            return
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        signatures = state.get("source_signatures")
+        if not isinstance(signatures, dict):
+            return
+        for relative_path in sorted(signatures):
+            relative_key = str(relative_path).replace("\\", "/")
+            self._prior_reachable_rel.add(relative_key)
+            source = (self.workspace_root / relative_path).resolve()
+            identity = self._file_identity(source)
+            if identity is not None:
+                self._change_signatures[relative_key] = identity
+
+    def _file_identity(self, path: Path) -> Optional[Dict[str, object]]:
+        """Return a cheap, deterministic identity for a source file.
+
+        Content is hashed for ordinary source files so a rewrite of identical
+        bytes (which still bumps mtime) is not mistaken for a change; oversized
+        files fall back to ``(mtime_ns, size)`` to bound I/O.
+        """
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        if not path.is_file():
+            return None
+        identity: Dict[str, object] = {"size": int(stat.st_size)}
+        if stat.st_size <= IDENTITY_HASH_MAX_BYTES:
+            try:
+                identity["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                return identity
+            except OSError:
+                pass
+        identity["mtime_ns"] = int(stat.st_mtime_ns)
+        return identity
+
+    def _relative_key(self, path: Path) -> str:
+        try:
+            return str(path.relative_to(self.workspace_root)).replace("\\", "/")
+        except ValueError:
+            return ""
+
+    def _is_relevant_source(self, relative_key: str) -> bool:
+        if not relative_key:
+            return False
+        if relative_key in self._prior_reachable_rel:
+            return True
+        for path in self.runtime_reachable_files:
+            if self._relative_key(path) == relative_key:
+                return True
+        return False
+
+    def _filter_significant_changes(self, changed_files: List[Path]) -> List[Path]:
+        """Drop duplicate notifications and topology-irrelevant changes.
+
+        A change is significant when the file's identity differs from the last
+        successfully processed identity AND the file is (or was) part of the
+        runtime-reachable topology, or is newly observed.  Repeated
+        notifications for an unchanged file never rebuild, and genuine changes
+        to files that are provably outside the runtime topology do not either.
+        """
+        significant: List[Path] = []
+        for path in changed_files:
+            relative_key = self._relative_key(path)
+            if not relative_key:
+                continue
+            previous = self._change_signatures.get(relative_key)
+
+            if not path.exists():
+                # Deletion matters only for a file that was part of the topology.
+                if previous is not None:
+                    significant.append(path)
+                continue
+
+            current = self._file_identity(path)
+            if current is None:
+                continue
+            if previous is not None and previous == current:
+                continue  # duplicate notification; source identity unchanged
+
+            if self._is_relevant_source(relative_key):
+                significant.append(path)
+            elif previous is None:
+                # First observation of an unknown file: refresh conservatively.
+                significant.append(path)
+        return significant
+
+    def _record_processed_change_identities(
+        self,
+        changed_files: Optional[List[Path]],
+        *,
+        baseline_exclude_files: Optional[List[Path]] = None,
+    ) -> None:
+        """Persist source edit evidence and the relevant file identities.
+
+        Journal-only updates can call this without a topology rebuild. Keys in
+        ``baseline_exclude_files`` are protected until their topology rebuild
+        succeeds, so a failed rebuild remains detectable and retryable.
+        """
+        baseline_exclusions = (
+            baseline_exclude_files
+            if baseline_exclude_files is not None else changed_files
+        )
+        changed_relative_keys = {
+            self._relative_key(path)
+            for path in (baseline_exclusions or [])
+            if self._relative_key(path)
+        }
+        journal_path = self.artifact_dir / "continuity" / "edit_journal.jsonl"
+        snapshot_dir = self.artifact_dir / "continuity" / "edit_source_baselines"
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        for path in sorted(self.runtime_reachable_files):
+            if not path.exists():
+                continue
+            relative_key = self._relative_key(path)
+            identity = self._file_identity(path)
+            if (
+                identity is not None
+                and relative_key
+                and relative_key not in changed_relative_keys
+            ):
+                self._change_signatures[relative_key] = identity
+                self._prior_reachable_rel.add(relative_key)
+            if relative_key and relative_key not in changed_relative_keys:
+                snapshot_key = hashlib.sha256(relative_key.encode("utf-8")).hexdigest()
+                snapshot_path = snapshot_dir / (snapshot_key + ".txt")
+                if not snapshot_path.exists():
+                    try:
+                        atomic_write_text(
+                            snapshot_path,
+                            path.read_text(encoding="utf-8"),
+                        )
+                    except (OSError, UnicodeError) as exc:
+                        self._log_error(
+                            "edit_baseline_write_failed",
+                            {"path": relative_key, "error": str(exc)},
+                        )
+                        raise
+        for path in changed_files or []:
+            relative_key = self._relative_key(path)
+            if not relative_key:
+                continue
+            snapshot_key = hashlib.sha256(relative_key.encode("utf-8")).hexdigest()
+            snapshot_path = snapshot_dir / (snapshot_key + ".txt")
+            try:
+                before = (
+                    snapshot_path.read_text(encoding="utf-8")
+                    if snapshot_path.exists()
+                    else None
+                )
+                after = path.read_text(encoding="utf-8") if path.exists() else None
+                if before != after:
+                    first_seen, last_seen = self._change_timestamps.get(
+                        path, (None, None)
+                    )
+                    event = build_edit_event(
+                        relative_key, before, after, observed_at=last_seen
+                    )
+                    event["observation_window"] = {
+                        "first_seen": first_seen,
+                        "last_seen": last_seen,
+                        "coalesced_notifications": True,
+                    }
+                    prior_identity = self._change_signatures.get(relative_key, {})
+                    if before is None and prior_identity.get("sha256"):
+                        event["before_sha256"] = prior_identity["sha256"]
+                        event["baseline_content_available"] = False
+                        event["change_kind"] = "modify"
+                        event["patch"] = None
+                        event["patch_truncated"] = False
+                        event["changed_ranges"] = []
+                        event["changed_symbols"] = []
+                        event["historical_ranges"] = []
+                        event["historical_symbols"] = []
+                    else:
+                        event["baseline_content_available"] = True
+                    append_edit_event(journal_path, event)
+                if after is None:
+                    snapshot_path.unlink(missing_ok=True)
+                else:
+                    atomic_write_text(snapshot_path, after)
+            except (OSError, UnicodeError, ValueError) as exc:
+                self._log_error(
+                    "edit_journal_write_failed",
+                    {"path": relative_key, "error": str(exc)},
+                )
+                raise
+            if path.exists():
+                identity = self._file_identity(path)
+                if identity is not None:
+                    self._change_signatures[relative_key] = identity
+                    if self._is_relevant_source(relative_key):
+                        self._prior_reachable_rel.add(relative_key)
+            else:
+                self._change_signatures.pop(relative_key, None)
+            self._change_timestamps.pop(path, None)
+
+    def _drain_pending_changes(self) -> None:
+        """Process queued change notifications once the quiet window elapses.
+
+        The drain runs on the monitor loop thread, not the watcher thread, so a
+        burst of notifications collapses into a single refresh cycle and events
+        that arrive while a rebuild is running are not discarded.  After a
+        failure the whole queued batch is retried with bounded exponential
+        backoff so a persistent failure cannot produce a rebuild storm.
+        """
+        now = time.monotonic()
+        with self._change_lock:
+            pending_since = self._pending_change_since
+            if pending_since is None:
+                return
+            if now - pending_since < self.change_debounce_seconds:
+                return
+            retry_not_before = self._change_retry_not_before
+            if retry_not_before is not None and now < retry_not_before:
+                return
+        try:
+            self._process_changes()
+        except Exception as exc:
+            self._register_change_failure(exc)
+            return
+        self._register_change_success()
+
+    def _next_retry_delay(self) -> float:
+        """Bounded exponential backoff for consecutive change-processing failures."""
+        base = float(self.change_debounce_seconds)
+        if base <= 0.0:
+            base = 1.0
+        exponent = min(self._consecutive_change_failures, 20)
+        delay = base * (2 ** exponent)
+        return min(delay, float(self.change_retry_backoff_cap_seconds))
+
+    def _register_change_failure(self, exc: Exception) -> None:
+        """Requeue the batch and schedule the next attempt after a backoff delay.
+
+        Failed changes stay in ``current_changes``.  The retry gate is NOT reset
+        by new change events, so a new genuine change is coalesced into the same
+        pending batch and cannot trigger an uncontrolled retry of the failing
+        batch before the backoff elapses.
+        """
+        LOG.warning("Deferred change processing failed: %s", exc)
+        delay = self._next_retry_delay()
+        now = time.monotonic()
+        with self._change_lock:
+            self._consecutive_change_failures += 1
+            self._last_change_backoff_seconds = delay
+            self._pending_change_since = now
+            self._change_retry_not_before = now + delay
+            failures = self._consecutive_change_failures
+        try:
+            self._log_activity(
+                "change_processing_backoff",
+                {
+                    "consecutive_failures": failures,
+                    "backoff_seconds": round(delay, 3),
+                    "next_retry_in_seconds": round(delay, 3),
+                    "error": str(exc),
+                },
+            )
+            self._emit_runtime_telemetry(
+                subsystem="WORKSPACE",
+                event="change_processing_backoff",
+                payload={
+                    "consecutive_failures": failures,
+                    "backoff_seconds": round(delay, 3),
+                },
+            )
+        except Exception:
+            pass
+
+    def _register_change_success(self) -> None:
+        """Reset failure/backoff state after a successful refresh cycle."""
+        with self._change_lock:
+            recovered_after = self._consecutive_change_failures
+            self._consecutive_change_failures = 0
+            self._last_change_backoff_seconds = 0.0
+            self._change_retry_not_before = None
+            if not self.current_changes:
+                self._pending_change_since = None
+        if recovered_after:
+            try:
+                self._log_activity(
+                    "change_processing_recovered",
+                    {"after_consecutive_failures": recovered_after},
+                )
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Rebuild state snapshot / restore
+    # ------------------------------------------------------------------
+
+    def _snapshot_runtime_state(self) -> Dict[str, object]:
+        """Capture every container mutated by a rebuild so it can be restored.
+
+        Rebuild replaces container *entries* (and reassigns the daemon-level
+        containers) rather than mutating inner values in place, so shallow
+        copies are sufficient and cheap.  A failed rebuild therefore never
+        leaves the daemon's in-memory indexes diverged from the last-good
+        generation.
+        """
+        session = self.runtime_session
+        return {
+            "runtime_locality_payload": dict(self.runtime_locality_payload),
+            "runtime_topology_edges": list(self.runtime_topology_edges),
+            "runtime_reachable_files": set(self.runtime_reachable_files),
+            "locality_object": dict(session.locality_index.object_locality),
+            "locality_runtime": dict(session.locality_index.runtime_locality),
+            "locality_ownership": dict(session.locality_index.ownership_locality),
+            "execution_paths": dict(session.execution_index.execution_paths),
+            "execution_chains": dict(session.execution_index.execution_chains),
+            "graph_nodes": dict(session.graph_index.node_index),
+            "graph_edges": dict(session.graph_index.edge_index),
+            "graph_zones": dict(session.graph_index.zone_index),
+            "ownership_locality": dict(
+                session.topology_retriever.ownership_index.ownership_locality
+            ),
+            "active_objects": set(session.active_objects),
+            "active_paths": set(session.active_paths),
+            "active_context_cache": dict(session.active_context_cache),
+            "session_metadata": dict(session.session_metadata),
+            "workspace_graph": session.workspace_graph,
+            "workspace_registry": session.workspace_registry,
+            "evidence_correlator": session.evidence_correlator,
+        }
+
+    def _restore_runtime_state(self, snapshot: Dict[str, object]) -> None:
+        """Reconstruct all mutable rebuild state from a snapshot."""
+        session = self.runtime_session
+
+        def _restore_dict(target, saved) -> None:
+            target.clear()
+            target.update(saved)
+
+        self.runtime_locality_payload.clear()
+        self.runtime_locality_payload.update(snapshot["runtime_locality_payload"])
+        self.runtime_topology_edges = list(snapshot["runtime_topology_edges"])
+        self.runtime_reachable_files = set(snapshot["runtime_reachable_files"])
+        _restore_dict(session.locality_index.object_locality, snapshot["locality_object"])
+        _restore_dict(session.locality_index.runtime_locality, snapshot["locality_runtime"])
+        _restore_dict(session.locality_index.ownership_locality, snapshot["locality_ownership"])
+        _restore_dict(session.execution_index.execution_paths, snapshot["execution_paths"])
+        _restore_dict(session.execution_index.execution_chains, snapshot["execution_chains"])
+        _restore_dict(session.graph_index.node_index, snapshot["graph_nodes"])
+        _restore_dict(session.graph_index.edge_index, snapshot["graph_edges"])
+        _restore_dict(session.graph_index.zone_index, snapshot["graph_zones"])
+        _restore_dict(
+            session.topology_retriever.ownership_index.ownership_locality,
+            snapshot["ownership_locality"],
+        )
+        session.active_objects.clear()
+        session.active_objects.update(snapshot["active_objects"])
+        session.active_paths.clear()
+        session.active_paths.update(snapshot["active_paths"])
+        _restore_dict(session.active_context_cache, snapshot["active_context_cache"])
+        _restore_dict(session.session_metadata, snapshot["session_metadata"])
+        session.workspace_graph = snapshot["workspace_graph"]
+        session.workspace_registry = snapshot["workspace_registry"]
+        session.evidence_correlator = snapshot["evidence_correlator"]
+
     def _rebuild_runtime_topology(
         self,
         changed_files: Optional[List[Path]] = None,
     ) -> None:
+        self._require_workspace_authority()
         if changed_files:
             self._record_python_change_intent(changed_files)
 
@@ -521,7 +1117,7 @@ class WorkspaceContinuityDaemon:
             "topology_rebuild_started",
             {
                 "changed_files": [
-                    str(path.relative_to(self.workspace_root))
+                    str(path.resolve().relative_to(self.workspace_root))
                     for path in (changed_files or [])
                 ],
             },
@@ -531,60 +1127,146 @@ class WorkspaceContinuityDaemon:
             event="topology_rebuild_started",
             payload={
                 "changed_files": [
-                    str(path.relative_to(self.workspace_root))
+                    str(path.resolve().relative_to(self.workspace_root))
                     for path in (changed_files or [])
                 ],
             },
         )
-        entrypoints = self._discover_entrypoints()
-        reachable_files = self._resolve_runtime_reachable_files(entrypoints)
-        self._populate_runtime_indexes(reachable_files)
-        self._build_and_validate_workspace_graph(
-            reachable_files,
-            entrypoints,
-        )
+        # Capture last-good in-memory state so a failed rebuild cannot leave the
+        # daemon's indexes diverged from the artifacts it previously published.
+        state_snapshot = self._snapshot_runtime_state()
+        currentness_published = False
+        try:
+            entrypoints = self._discover_entrypoints()
+            reachable_files = self._resolve_runtime_reachable_files(entrypoints)
+            self._populate_runtime_indexes(reachable_files)
+            self._build_and_validate_workspace_graph(
+                reachable_files,
+                entrypoints,
+            )
 
-        focus = self._infer_active_focus_from_chat()
-        activation = self._infer_locality_activation(focus)
-        compact_bundle = self._build_compact_bundle(focus, activation)
-        active_context = self._build_active_context_payload(
-            focus, compact_bundle, activation
-        )
-        topology_payload = {
-            "entrypoints": [self._pecs_id_from_path(p) for p in entrypoints],
-            "edges": self.runtime_topology_edges,
-            "edge_count": len(self.runtime_topology_edges),
-        }
+            focus = self._infer_active_focus_from_chat()
+            activation = self._infer_locality_activation(focus)
+            compact_bundle = self._build_compact_bundle(focus, activation)
+            active_context = self._build_active_context_payload(
+                focus, compact_bundle, activation
+            )
+            topology_payload = {
+                "entrypoints": [self._pecs_id_from_path(p) for p in entrypoints],
+                "edges": self.runtime_topology_edges,
+                "edge_count": len(self.runtime_topology_edges),
+            }
 
-        self._write_json("locality_index.json", self.runtime_locality_payload)
-        self._write_json("topology_compact.json", topology_payload)
-        self._write_json("compact_bundle.json", compact_bundle)
-        self._write_json("active_context.json", active_context)
-        self._write_runtime_topology_snapshot(activation)
-        self._write_json(
-            "session_context.json",
-            {
-                "workspace_root": str(self.workspace_root),
-                "active_objects": sorted(self.runtime_session.active_objects),
-                "active_paths": sorted(self.runtime_session.active_paths),
-                "active_topology_zone": focus.get("active_topology_zone"),
-                "current_issue": focus.get("current_issue"),
-            },
-        )
-        self._write_json(
-            "daemon_state.json",
-            {
-                "workspace_root": str(self.workspace_root),
-                "artifact_dir": str(self.artifact_dir),
-                "changed_files": list(self._last_changed_python_files),
-                "runtime_reachable_count": len(self.runtime_reachable_files),
-                "topology_edge_count": len(self.runtime_topology_edges),
-                "runtime_locality_payload_count": len(self.runtime_locality_payload),
-                "last_rebuild_timestamp": time.time(),
-            },
-        )
-        self._last_rebuild_timestamp = time.time()
-        self._write_health_state()
+            locality_published = self._write_json(
+                "locality_index.json", self.runtime_locality_payload
+            )
+            topology_published = self._write_json(
+                "topology_compact.json", topology_payload
+            )
+            if not (locality_published and topology_published):
+                raise RuntimeError(
+                    "Core topology publication failed; currentness was not certified"
+                )
+
+            # Derived, session and state artifacts are written BEFORE the marker,
+            # so the single commit point below implies the whole generation is
+            # durable.  The marker's validity contract still certifies only the
+            # core pair; its certified artifact set is deliberately unchanged.
+            # Every generation artifact write is checked, so a partially written
+            # generation can never be certified as current.
+            compact_published = self._write_json(
+                "compact_bundle.json", compact_bundle
+            )
+            active_context_published = self._write_json(
+                "active_context.json", active_context
+            )
+            snapshot_published = self._write_runtime_topology_snapshot(activation)
+            session_context_published = self._write_json(
+                "session_context.json",
+                {
+                    "workspace_root": str(self.workspace_root),
+                    "active_objects": sorted(self.runtime_session.active_objects),
+                    "active_paths": sorted(self.runtime_session.active_paths),
+                    "active_topology_zone": focus.get("active_topology_zone"),
+                    "current_issue": focus.get("current_issue"),
+                },
+            )
+            daemon_state_published = self._write_json(
+                "daemon_state.json",
+                {
+                    "workspace_root": str(self.workspace_root),
+                    "artifact_dir": str(self.artifact_dir),
+                    "entrypoints": [
+                        str(path.relative_to(self.workspace_root))
+                        for path in self._discover_entrypoints()
+                    ],
+                    "changed_files": list(self._last_changed_python_files),
+                    "runtime_reachable_count": len(self.runtime_reachable_files),
+                    "topology_edge_count": len(self.runtime_topology_edges),
+                    "runtime_locality_payload_count": len(self.runtime_locality_payload),
+                    "last_rebuild_timestamp": time.time(),
+                    "source_signatures": {
+                        str(path.relative_to(self.workspace_root)): {
+                            "mtime_ns": path.stat().st_mtime_ns,
+                            "size": path.stat().st_size,
+                        }
+                        for path in sorted(self.runtime_reachable_files)
+                        if path.exists()
+                    },
+                },
+            )
+
+            failed_generation_artifacts = [
+                name
+                for name, published in (
+                    ("compact_bundle.json", compact_published),
+                    ("active_context.json", active_context_published),
+                    ("session_context.json", session_context_published),
+                    ("daemon_state.json", daemon_state_published),
+                    (
+                        "runtime_topology_snapshots/latest_snapshot.json",
+                        snapshot_published,
+                    ),
+                )
+                if not published
+            ]
+            if failed_generation_artifacts:
+                raise RuntimeError(
+                    "Derived generation publication failed for "
+                    + ", ".join(failed_generation_artifacts)
+                    + "; currentness was not certified"
+                )
+
+            # Single publication commit point.  Publishing the marker last means
+            # its presence certifies a fully written generation; a failure before
+            # this point leaves the previous marker, whose hashes no longer match
+            # the new core pair, so currentness/health truthfully report the
+            # generation as not published.
+            try:
+                publish_currentness(
+                    self.workspace_root,
+                    self._producer_repo_root(),
+                    authority=self._workspace_authority.record,
+                )
+            except RuntimeError as exc:
+                self._log_error(
+                    "producer_currentness_publish_failed", {"error": str(exc)}
+                )
+                raise
+            currentness_published = True
+
+            self._last_rebuild_timestamp = time.time()
+            self._write_health_state()
+        except Exception:
+            self._restore_runtime_state(state_snapshot)
+            if currentness_published:
+                # A step after the commit point failed: revoke certification so a
+                # partially published generation is never certified.
+                self._rollback_failed_maintenance_marker()
+            raise
+        # Record identities only after the rebuild has fully succeeded, so a
+        # failed rebuild leaves last-good identities and artifacts intact.
+        self._record_processed_change_identities(changed_files)
 
         self._log_continuity(
             "projection_refresh_started",
@@ -837,8 +1519,13 @@ class WorkspaceContinuityDaemon:
         excluded_paths: Set[str] = set()
         queue: Deque[Path] = deque(entrypoints)
 
+        canonical_root = self.workspace_root.resolve()
         while queue:
             path = queue.popleft().resolve()
+            try:
+                path.relative_to(canonical_root)
+            except ValueError:
+                continue
 
             if path in reachable:
                 continue
@@ -947,14 +1634,40 @@ class WorkspaceContinuityDaemon:
         module_path = self.workspace_root.joinpath(*parts)
 
         direct = module_path.with_suffix(".py")
-        if direct.exists() and not self._is_hard_excluded(direct):
+        if (
+            direct.exists()
+            and self._has_exact_workspace_path_case(direct)
+            and not self._is_hard_excluded(direct)
+        ):
             return direct.resolve()
 
         init_file = module_path / "__init__.py"
-        if init_file.exists() and not self._is_hard_excluded(init_file):
+        if (
+            init_file.exists()
+            and self._has_exact_workspace_path_case(init_file)
+            and not self._is_hard_excluded(init_file)
+        ):
             return init_file.resolve()
 
         return None
+
+    def _has_exact_workspace_path_case(self, path: Path) -> bool:
+        try:
+            relative = path.relative_to(self.workspace_root)
+        except ValueError:
+            return False
+
+        current = self.workspace_root
+        for part in relative.parts:
+            if not current.is_dir():
+                return False
+            try:
+                if part not in {entry.name for entry in current.iterdir()}:
+                    return False
+            except OSError:
+                return False
+            current = current / part
+        return current.is_file()
 
     def _populate_runtime_indexes(self, reachable_files: Set[Path]) -> None:
         self.runtime_reachable_files = set(reachable_files)
@@ -988,6 +1701,9 @@ class WorkspaceContinuityDaemon:
             path_id = self._path_id_from_path(path)
             pecs_id = self._pecs_id_from_path(path)
 
+            from pecs_query.evidence_contract import source_snapshot
+            snapshot = source_snapshot(self.workspace_root, str(path.relative_to(self.workspace_root)))
+            definitions = snapshot.get("symbols", [])
             class_name, method_name = self._extract_symbol_metadata(path)
             runtime_zone = self._runtime_zone_for_path(path)
             edges = self._extract_runtime_edges(path)
@@ -998,21 +1714,36 @@ class WorkspaceContinuityDaemon:
                 "class": class_name,
                 "method": method_name,
                 "runtime_zone": runtime_zone,
+                "source_sha256": snapshot.get("source_sha256"),
+                "symbol_schema": "pecs.scoped_symbols.v1",
+                "symbols": definitions,
             }
 
             anchors = [pecs_id]
-            if class_name:
-                anchors.append(f"{pecs_id}.{class_name}")
-            if method_name:
-                anchors.append(f"{pecs_id}.{method_name}")
+            for definition in definitions:
+                symbol_id = pecs_id + "." + definition["name"]
+                anchors.append(symbol_id)
+                self.runtime_locality_payload[symbol_id] = {
+                    "file": str(path.relative_to(self.workspace_root)),
+                    "class": definition["class"], "method": definition["method"],
+                    "symbol_kind": definition["kind"], "runtime_zone": runtime_zone,
+                    "source_sha256": snapshot.get("source_sha256"),
+                    "symbol_schema": "pecs.scoped_symbols.v1",
+                    "line_range": {
+                        "start": definition["line"],
+                        "end": definition["end_line"],
+                    },
+                }
             for runtime_anchor in sorted(runtime_anchor_ids):
                 anchors.append(runtime_anchor)
-                self.runtime_locality_payload[runtime_anchor] = {
-                    "file": str(path.relative_to(self.workspace_root)),
-                    "class": class_name,
-                    "method": method_name,
-                    "runtime_zone": runtime_zone,
-                }
+                if runtime_anchor not in self.runtime_locality_payload:
+                    self.runtime_locality_payload[runtime_anchor] = {
+                        "file": str(path.relative_to(self.workspace_root)),
+                        "class": "", "method": "", "runtime_zone": runtime_zone,
+                        "symbol_kind": "unresolved_runtime_anchor",
+                        "source_sha256": snapshot.get("source_sha256"),
+                        "symbol_schema": "pecs.scoped_symbols.v1",
+                    }
 
             self.runtime_session.locality_index.register_object_locality(
                 object_id, anchors
@@ -1107,6 +1838,44 @@ class WorkspaceContinuityDaemon:
                     },
                 )
 
+        # Add conservative AST-derived static wiring to the same scoped graph.
+        # Keep it out of legacy anchor/index registration above: these edges
+        # describe possible source wiring, not runtime observation.
+        canonical_root = self.workspace_root.resolve()
+        source_bytes: Dict[str, bytes] = {}
+        expected_hashes: Dict[str, str] = {}
+        for path in sorted(reachable_files):
+            try:
+                resolved = path.resolve()
+                relative = path.relative_to(self.workspace_root).as_posix()
+                resolved.relative_to(canonical_root)
+                raw = resolved.read_bytes()
+            except (OSError, ValueError):
+                continue
+            module_id = self._pecs_id_from_path(path)
+            current_hash = self.runtime_locality_payload.get(module_id, {}).get("source_sha256")
+            if not isinstance(current_hash, str) or not current_hash:
+                continue
+            source_bytes[relative] = raw
+            expected_hashes[relative] = current_hash
+
+        static_graph = build_static_workspace_graph_data(
+            str(canonical_root), source_bytes, expected_hashes
+        )
+        edge_indices = {
+            (edge.get("from"), edge.get("to"), edge.get("type")): index
+            for index, edge in enumerate(self.runtime_topology_edges)
+        }
+        for edge in static_graph.runtime_topology_edges:
+            if edge.get("from") not in self.runtime_locality_payload or edge.get("to") not in self.runtime_locality_payload:
+                continue
+            key = (edge.get("from"), edge.get("to"), edge.get("type"))
+            if key in edge_indices:
+                existing = self.runtime_topology_edges[edge_indices[key]]
+                existing.update({k: v for k, v in edge.items() if k not in {"from", "to", "type"}})
+                continue
+            edge_indices[key] = len(self.runtime_topology_edges)
+            self.runtime_topology_edges.append(edge)
 
     def _extract_runtime_edges(self, path: Path) -> List[Dict[str, str]]:
         edges: List[Dict[str, str]] = []
@@ -1131,6 +1900,147 @@ class WorkspaceContinuityDaemon:
         qaction_factories = self._discover_qaction_factories(tree)
         qaction_vars: Set[str] = set()
         qshortcut_vars: Set[str] = set()
+
+        function_types = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+        def declarations_in_scope(scope):
+            found = []
+
+            def visit(node):
+                if isinstance(node, (ast.ClassDef,) + function_types):
+                    found.append(node)
+                    return
+                for child in ast.iter_child_nodes(node):
+                    visit(child)
+
+            for statement in scope.body:
+                visit(statement)
+            return found
+
+        def emit_ownership_edges(scope, scope_id):
+            for declaration in declarations_in_scope(scope):
+                declaration_id = f"{scope_id}.{declaration.name}"
+                if isinstance(declaration, ast.ClassDef):
+                    edge_type = "ast_class_containment"
+                elif isinstance(scope, ast.ClassDef):
+                    edge_type = "ast_method_containment"
+                else:
+                    edge_type = "ast_function_containment"
+                edges.append({
+                    "from": scope_id,
+                    "to": declaration_id,
+                    "type": "ownership",
+                    "derivation": edge_type,
+                    "line": declaration.lineno,
+                })
+                emit_ownership_edges(declaration, declaration_id)
+
+        def calls_in_scope(scope):
+            found = []
+
+            def visit(node):
+                if isinstance(node, (ast.ClassDef,) + function_types):
+                    return
+                if isinstance(node, ast.Call):
+                    found.append(node)
+                for child in ast.iter_child_nodes(node):
+                    visit(child)
+
+            for statement in scope.body:
+                visit(statement)
+            return found
+
+        def emit_function_scope(
+            scope,
+            scope_id,
+            enclosing_functions,
+            class_id="",
+            class_methods=None,
+        ):
+            declarations = declarations_in_scope(scope)
+            children = [item for item in declarations if isinstance(item, function_types)]
+            child_classes = [item for item in declarations if isinstance(item, ast.ClassDef)]
+            visible_functions = dict(enclosing_functions)
+            child_ids = {}
+            for child in children:
+                child_id = f"{scope_id}.{child.name}"
+                child_ids[id(child)] = child_id
+                visible_functions[child.name] = child_id
+
+            for call in calls_in_scope(scope):
+                if isinstance(call.func, ast.Name):
+                    target_id = visible_functions.get(call.func.id)
+                    if target_id:
+                        edges.append({
+                            "from": scope_id,
+                            "to": target_id,
+                            "type": "method_call",
+                            "derivation": "ast_local_function_call",
+                            "line": call.lineno,
+                        })
+                elif (
+                    class_id
+                    and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "self"
+                    and call.func.attr in (class_methods or set())
+                ):
+                    edges.append({
+                        "from": scope_id,
+                        "to": f"{class_id}.{call.func.attr}",
+                        "type": "method_call",
+                        "derivation": "ast_self_call",
+                        "line": call.lineno,
+                    })
+
+            for child in children:
+                emit_function_scope(
+                    child,
+                    child_ids[id(child)],
+                    visible_functions,
+                    class_id=class_id,
+                    class_methods=class_methods,
+                )
+
+            for child_class in child_classes:
+                child_class_id = f"{scope_id}.{child_class.name}"
+                emit_class_scope(child_class, child_class_id, visible_functions)
+
+        def emit_class_scope(scope, scope_id, enclosing_functions):
+            declarations = declarations_in_scope(scope)
+            methods = [item for item in declarations if isinstance(item, function_types)]
+            nested_classes = [item for item in declarations if isinstance(item, ast.ClassDef)]
+            class_methods = {method.name for method in methods}
+            for method in methods:
+                emit_function_scope(
+                    method,
+                    f"{scope_id}.{method.name}",
+                    enclosing_functions,
+                    class_id=scope_id,
+                    class_methods=class_methods,
+                )
+            for nested_class in nested_classes:
+                emit_class_scope(
+                    nested_class,
+                    f"{scope_id}.{nested_class.name}",
+                    enclosing_functions,
+                )
+
+        # Structural containment follows lexical AST scope. Calls are emitted
+        # only for declared local functions or statically declared self methods;
+        # dynamic receivers remain unresolved.
+        emit_ownership_edges(tree, source_id)
+        module_functions = {
+            item.name: f"{source_id}.{item.name}"
+            for item in declarations_in_scope(tree)
+            if isinstance(item, function_types)
+        }
+        for item in declarations_in_scope(tree):
+            if isinstance(item, ast.ClassDef):
+                class_id = f"{source_id}.{item.name}"
+                emit_class_scope(item, class_id, module_functions)
+            elif isinstance(item, function_types):
+                emit_function_scope(item, f"{source_id}.{item.name}", module_functions)
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Assign):
@@ -1183,6 +2093,8 @@ class WorkspaceContinuityDaemon:
                                 "type": "signal_slot",
                             }
                         )
+                        edges.append({"from": source_anchor, "to": target_anchor,
+                                      "type": "callback_execution", "derivation": "ast_connect", "line": call.lineno})
                 if self._is_qaction_ownership_call(call):
                     action_var = self._extract_action_argument(call)
                     if action_var:
@@ -1270,11 +2182,15 @@ class WorkspaceContinuityDaemon:
             "shortcut_register",
             "qaction_ownership",
             "shortcut_ownership",
+            "callback_ownership",
             "signal_slot",
             "dialog_launch",
             "subprocess_launch",
             "overlay_propagation",
             "viewer_propagation",
+            "method_call",
+            "callback_execution",
+            "ownership",
         }
         for edge in edges:
             if edge.get("type") not in _interaction_types:
@@ -1442,18 +2358,15 @@ class WorkspaceContinuityDaemon:
         except Exception:
             return "", ""
 
-        class_name = ""
-        method_name = ""
-
-        for node in ast.walk(tree):
-            if not class_name and isinstance(node, ast.ClassDef):
-                class_name = node.name
-            if not method_name and isinstance(node, ast.FunctionDef):
-                method_name = node.name
-            if class_name and method_name:
-                break
-
-        return class_name, method_name
+        # Backward-compatible representative, with real lexical ownership.
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                method = next((n.name for n in node.body
+                               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), "")
+                return node.name, method
+        function = next((n.name for n in tree.body
+                         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))), "")
+        return "", function
 
     def _runtime_zone_for_path(self, path: Path) -> str:
         rel = str(path.relative_to(self.workspace_root)).lower()
@@ -1648,6 +2561,19 @@ class WorkspaceContinuityDaemon:
             )
             return
 
+        verified_activation = any(
+            str(event.get("source", "")) in self.runtime_locality_payload
+            or str(event.get("target", "")) in self.runtime_locality_payload
+            for event in self.runtime_activation_logger.read_events()
+            if isinstance(event, dict)
+        )
+        if verified_activation:
+            self._log_activity(
+                "verified_runtime_activation_reconciliation",
+                {"reason": "known locality identity"},
+            )
+            self._rebuild_runtime_topology()
+
         self._log_activity(
             "runtime_activation_detected",
             {
@@ -1699,7 +2625,7 @@ class WorkspaceContinuityDaemon:
             reason="runtime activation update",
         )
 
-    def _write_runtime_topology_snapshot(self, activation: Dict[str, object]) -> None:
+    def _write_runtime_topology_snapshot(self, activation: Dict[str, object]) -> bool:
         snapshot_path = self.runtime_snapshot_dir / "latest_snapshot.json"
         snapshot = {
             "workspace_root": str(self.workspace_root),
@@ -1708,7 +2634,7 @@ class WorkspaceContinuityDaemon:
             "activation_confidence": activation.get("activation_confidence", {}),
             "runtime_edges": [edge for edge in self.runtime_topology_edges[:80]],
         }
-        self._write_json_path(snapshot_path, snapshot)
+        return self._write_json_path(snapshot_path, snapshot)
 
     def _should_run_continuity_refresh(self) -> bool:
         now = time.time()
@@ -2010,9 +2936,9 @@ class WorkspaceContinuityDaemon:
             self._on_chat_history_update()
 
     def _ensure_chat_history_file(self) -> None:
-        self._chat_history_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self._chat_history_path.parent)
         if not self._chat_history_path.exists():
-            self._chat_history_path.write_text("[]\n", encoding="utf-8")
+            atomic_write_text(self._chat_history_path, "[]\n")
 
     def _append_system_chat_event(
         self,
@@ -2046,20 +2972,30 @@ class WorkspaceContinuityDaemon:
         }
 
         try:
-            raw = json.loads(self._chat_history_path.read_text(encoding="utf-8"))
-        except Exception:
-            raw = []
+            with history_lock(self.workspace_root):
+                try:
+                    raw = json.loads(self._chat_history_path.read_text(encoding="utf-8"))
+                except Exception:
+                    raw = []
 
-        history = raw if isinstance(raw, list) else []
-        if history and isinstance(history[-1], dict):
-            if history[-1].get("event_id") == event_id:
-                return
+                history = raw if isinstance(raw, list) else []
+                if history and isinstance(history[-1], dict):
+                    if history[-1].get("event_id") == event_id:
+                        return
 
-        history.append(payload)
-        self._chat_history_path.write_text(
-            json.dumps(history, indent=2, ensure_ascii=True),
-            encoding="utf-8",
-        )
+                history.append(payload)
+                atomic_write_text(
+                    self._chat_history_path,
+                    json.dumps(history, indent=2, ensure_ascii=True),
+                )
+        except LockTimeoutError:
+            LOG.warning(
+                "Timed out appending daemon chat event to %s", self._chat_history_path
+            )
+            return
+        except OSError as exc:
+            LOG.warning("Failed to append daemon chat event: %s", exc)
+            return
         try:
             self._last_chat_history_mtime = self._chat_history_path.stat().st_mtime
         except OSError:
@@ -2298,14 +3234,14 @@ class WorkspaceContinuityDaemon:
         self,
         cycle_name: str,
         operation,
-    ) -> None:
+    ) -> bool:
         if not self._acquire_cycle_lock():
             LOG.info(
                 "Skipped daemon cycle '%s' for workspace %s due to active lock.",
                 cycle_name,
                 self.workspace_root,
             )
-            return
+            return False
 
         try:
             operation()
@@ -2319,6 +3255,101 @@ class WorkspaceContinuityDaemon:
             self._write_json("daemon_cycle_validation.json", cycle_validation)
         finally:
             self._release_cycle_lock()
+        return True
+
+    def refresh_topology(self) -> bool:
+        """Synchronously rebuild bounded topology through a verified transaction."""
+        self.run_maintenance_publication()
+        return True
+
+    def run_maintenance_publication(self) -> Dict[str, Any]:
+        """Own the complete generation-bound publication transaction.
+
+        Acquire the maintenance authority (generation G), produce locality and
+        topology, publish the currentness marker bound to G, verify that
+        committed marker against G, and only then release G.  The authority is
+        held until verification succeeds, so no replacement producer can acquire
+        a new generation mid-transaction.  Raises on any failure; a failed
+        transaction never leaves a marker certifying its generation.
+        """
+        temporary_authority = False
+        if self._workspace_authority is None:
+            if not self._acquire_workspace_authority("maintenance"):
+                raise RuntimeError(
+                    "Producer topology refresh was skipped because the workspace authority is already held"
+                )
+            temporary_authority = True
+        try:
+            def refresh_generation() -> None:
+                self._rebuild_runtime_topology()
+                self._rebuild_source_symbol_index()
+
+            ran = self._run_cycle_locked(
+                cycle_name="explicit_topology_refresh",
+                operation=refresh_generation,
+            )
+            if not ran:
+                raise RuntimeError(
+                    "Producer topology refresh did not run because a cycle lock is active"
+                )
+            authority = dict(self._workspace_authority.record)
+            status = currentness_status(
+                self.workspace_root,
+                self._producer_repo_root(),
+                expected_authority=authority,
+                require_authority=True,
+            )
+            if not status.get("current"):
+                raise RuntimeError(
+                    f"Maintenance publication verification failed: {status.get('reason')}"
+                )
+            return self._read_currentness_marker()
+        except BaseException:
+            self._rollback_failed_maintenance_marker()
+            raise
+        finally:
+            if temporary_authority:
+                self._release_workspace_authority()
+
+    def _read_currentness_marker(self) -> Dict[str, Any]:
+        path = self.artifact_dir / "producer_currentness.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def _rollback_failed_maintenance_marker(self) -> None:
+        """A failed maintenance transaction must not leave a certifying marker."""
+        authority = self._workspace_authority
+        if authority is None:
+            return
+        generation = authority.record.get("generation")
+        marker = self._read_currentness_marker()
+        marker_authority = marker.get("authority") if isinstance(marker, dict) else None
+        if isinstance(marker_authority, dict) and marker_authority.get("generation") == generation:
+            self._log_error(
+                "maintenance_currentness_rolled_back",
+                {"generation": generation},
+            )
+            (self.artifact_dir / "producer_currentness.json").unlink(missing_ok=True)
+
+    def _acquire_workspace_authority(self, kind: str) -> bool:
+        repo_root = self._producer_repo_root()
+        authority = WorkspaceAuthority(self.workspace_root, repo_root, kind)
+        if not authority.acquire(producer_identity(repo_root)["fingerprint"]):
+            return False
+        self._workspace_authority = authority
+        return True
+
+    def _release_workspace_authority(self) -> None:
+        if self._workspace_authority is not None:
+            self._workspace_authority.release()
+            self._workspace_authority = None
+
+    def _require_workspace_authority(self) -> None:
+        if self._workspace_authority is None or not self._workspace_authority.owns_authority():
+            raise RuntimeError("Workspace daemon has no active publication authority")
 
     def _count_persistence_signals(self, chat_data: List[Dict[str, object]]) -> int:
         persistence_tokens = (
@@ -2440,16 +3471,16 @@ class WorkspaceContinuityDaemon:
             },
         )
 
-    def _write_json(self, name: str, data: object) -> None:
+    def _write_json(self, name: str, data: object) -> bool:
         path = self.artifact_dir / name
-        self._write_json_path(path, data)
+        return self._write_json_path(path, data)
 
     def _canonical_json(self, data: object) -> str:
         return json.dumps(
             data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
 
-    def _write_json_path(self, path: Path, data: object) -> None:
+    def _write_json_path(self, path: Path, data: object) -> bool:
         if isinstance(data, dict) and "workspace_metadata" not in data:
             data = dict(data)
             data["workspace_metadata"] = self._workspace_metadata()
@@ -2470,17 +3501,18 @@ class WorkspaceContinuityDaemon:
                             "projection_no_changes",
                             {"path": str(path.relative_to(self.artifact_dir))},
                         )
-                    return
+                    return True
             except Exception:
                 # If existing content is invalid, rewrite once with canonical payload.
                 pass
 
         for attempt in range(1, 4):
             try:
-                path.write_text(
-                    json.dumps(data, indent=2, sort_keys=True), encoding="utf-8"
-                )
-                return
+                try:
+                    write_json_atomically(path, data)
+                except OSError:
+                    raise
+                return True
             except OSError as exc:
                 if attempt >= 3:
                     self._log_error(
@@ -2518,8 +3550,13 @@ class WorkspaceContinuityDaemon:
                 )
                 LOG.warning("Failed to write PECS artifact %s: %s", path, exc)
                 break
+        return False
+
+    def _producer_repo_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
 
     def _write_pid_file(self) -> None:
+        self._require_workspace_authority()
         pid_path = self.artifact_dir / self.pid_file_name
         try:
             pid_path.write_text(str(os.getpid()), encoding="utf-8")
@@ -2558,6 +3595,9 @@ class WorkspaceContinuityDaemon:
             continuity_ready = True
 
         core_artifacts = {
+            "source_symbol_index.json": (
+                self.artifact_dir / SOURCE_SYMBOL_INDEX_FILENAME
+            ).is_file(),
             "locality_index.json": (self.artifact_dir / "locality_index.json").exists(),
             "topology_compact.json": (self.artifact_dir / "topology_compact.json").exists(),
             "compact_bundle.json": (self.artifact_dir / "compact_bundle.json").exists(),
@@ -2580,6 +3620,31 @@ class WorkspaceContinuityDaemon:
             issues.append(
                 "workspace registry validation artifact missing"
             )
+        if not self._source_symbol_index_ready:
+            issues.append("source symbol index missing or invalid")
+
+        authority = (
+            self._workspace_authority.record
+            if self._workspace_authority is not None and self._workspace_authority.owns_authority()
+            else WorkspaceAuthority.active_record(self.workspace_root)
+        )
+        authority_current = bool(
+            authority
+            and authority.get("workspace_root") == str(self.workspace_root.resolve())
+            and authority.get("pid") == os.getpid()
+        )
+        if (
+            core_artifacts["locality_index.json"]
+            and core_artifacts["topology_compact.json"]
+            and not authority_current
+        ):
+            issues.append("workspace authority does not identify this daemon")
+
+        provenance = {"current": True, "reason": "core artifacts unavailable"}
+        if core_artifacts["locality_index.json"] and core_artifacts["topology_compact.json"]:
+            provenance = currentness_status(self.workspace_root, self._producer_repo_root())
+            if not provenance["current"]:
+                issues.append(f"producer currentness invalid: {provenance['reason']}")
 
         status = "healthy" if not issues else "unhealthy"
         if self._start_timestamp is None:
@@ -2594,27 +3659,143 @@ class WorkspaceContinuityDaemon:
             "artifact_dir": str(self.artifact_dir),
             "pid": os.getpid(),
             "daemon_version": self._daemon_version(),
+            "producer_build_identity": dict(DAEMON_BUILD_IDENTITY),
             "start_time": start_timestamp,
             "last_health_update": time.time(),
             "uptime_seconds": round(uptime_seconds, 2),
             "runtime_reachable_count": len(self.runtime_reachable_files),
             "topology_edge_count": len(self.runtime_topology_edges),
             "runtime_locality_payload_count": len(self.runtime_locality_payload),
+            "source_symbol_index_ready": self._source_symbol_index_ready,
+            "source_symbol_index_file_count": len(self.source_symbol_index.files),
             "retrieval_ready": runtime_ready,
             "topology_ready": topology_ready,
             "continuity_ready": continuity_ready,
             "last_rebuild_timestamp": self._last_rebuild_timestamp,
             "last_continuity_refresh_timestamp": self._last_continuity_refresh_timestamp,
             "last_continuity_refresh_status": self._last_continuity_refresh_status,
+            "change_retry": {
+                "consecutive_failures": self._consecutive_change_failures,
+                "last_backoff_seconds": round(self._last_change_backoff_seconds, 3),
+                "next_retry_in_seconds": (
+                    max(0.0, round(self._change_retry_not_before - time.monotonic(), 3))
+                    if self._change_retry_not_before is not None
+                    else 0.0
+                ),
+                "pending_change_count": len(self.current_changes),
+            },
             "health_issues": issues,
             "status": status,
             "core_artifacts": core_artifacts,
+            "producer_currentness": provenance,
+            "workspace_authority": authority,
+            "authority_current": authority_current,
         }
 
     def _write_health_state(self) -> None:
+        self._require_workspace_authority()
         self._write_json(
             "daemon_health.json",
             self._health_status(),
+        )
+
+    def _load_source_symbol_index(self) -> Tuple[SourceSymbolIndex, bool]:
+        path = self.artifact_dir / SOURCE_SYMBOL_INDEX_FILENAME
+        if not path.is_file():
+            return SourceSymbolIndex.empty(self.workspace_root), False
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return SourceSymbolIndex.from_payload(self.workspace_root, payload), True
+        except (OSError, ValueError, TypeError) as exc:
+            LOG.warning("Source symbol index is unavailable at %s: %s", path, exc)
+            return SourceSymbolIndex.empty(self.workspace_root), False
+
+    def _source_scan_files(self) -> List[Path]:
+        return self._source_scan_files_under(self.workspace_root)
+
+    def _source_scan_files_under(self, root: Path) -> List[Path]:
+        files = scan_workspace_source_files(root)
+        return [path for path in files if not self._is_hard_excluded(path)]
+
+    def _persist_source_symbol_index(self) -> None:
+        if not self._write_json(
+            SOURCE_SYMBOL_INDEX_FILENAME,
+            self.source_symbol_index.to_dict(),
+        ):
+            raise RuntimeError("Source symbol index publication failed")
+        self._source_symbol_index_ready = True
+
+    def _rebuild_source_symbol_index(self) -> None:
+        self._require_workspace_authority()
+        results = self.source_symbol_index.rebuild(self._source_scan_files())
+        self._persist_source_symbol_index()
+        unavailable = [item for item in results if item.get("state") == "unavailable"]
+        if unavailable:
+            self._log_error(
+                "source_symbol_index_incomplete",
+                {"unavailable_files": unavailable[:32], "count": len(unavailable)},
+            )
+        self._log_activity(
+            "source_symbol_index_refreshed",
+            {
+                "file_count": len(self.source_symbol_index.files),
+                "symbol_count": sum(
+                    len(record.get("symbols", []))
+                    for record in self.source_symbol_index.files.values()
+                ),
+                "unavailable_file_count": len(unavailable),
+            },
+        )
+
+    def _update_source_symbol_index(self, changed_files: List[Path]) -> None:
+        self._require_workspace_authority()
+        if not self._source_symbol_index_ready:
+            self._rebuild_source_symbol_index()
+            return
+        results = self.source_symbol_index.update_files(changed_files)
+        if not results:
+            return
+        self._persist_source_symbol_index()
+        unavailable = [item for item in results if item.get("state") == "unavailable"]
+        if unavailable:
+            self._log_error(
+                "source_symbol_index_file_unavailable",
+                {"files": unavailable[:32], "count": len(unavailable)},
+            )
+        self._log_activity(
+            "source_symbol_index_updated",
+            {
+                "changed_file_count": len(results),
+                "indexed_file_count": len(self.source_symbol_index.files),
+                "unavailable_file_count": len(unavailable),
+            },
+        )
+
+    def _update_source_directory_index(self, directories: List[Path]) -> None:
+        self._require_workspace_authority()
+        if not self._source_symbol_index_ready:
+            self._rebuild_source_symbol_index()
+            return
+        changed_count = 0
+        for directory in directories:
+            relative = self._relative_key(directory)
+            if not relative:
+                continue
+            changed_count += self.source_symbol_index.remove_prefix(relative)
+            if directory.is_dir():
+                results = self.source_symbol_index.update_files(
+                    self._source_scan_files_under(directory)
+                )
+                changed_count += len(results)
+        if not changed_count:
+            return
+        self._persist_source_symbol_index()
+        self._log_activity(
+            "source_symbol_index_directory_updated",
+            {
+                "directory_count": len(directories),
+                "changed_file_count": changed_count,
+            },
         )
 
     def _is_monitored_file(self, path: Path) -> bool:
@@ -2626,7 +3807,7 @@ class WorkspaceContinuityDaemon:
         if path == self.runtime_activation_logger.event_path:
             return True
 
-        if path.suffix != ".py":
+        if path.suffix.lower() not in {".py", ".pyw"}:
             return False
 
         if self._is_hard_excluded(path):
@@ -2643,7 +3824,7 @@ class WorkspaceContinuityDaemon:
             return True
 
         for part in rel_parts:
-            if part in HARD_EXCLUDED_DIRS:
+            if part in HARD_EXCLUDED_DIRS or _is_working_data_part(part):
                 return True
 
         return False

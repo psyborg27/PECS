@@ -1,10 +1,13 @@
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integrations.commandcode_adapter import CommandCodeAdapter
 from integrations.continue_adapter import ContinueAdapter
 from integrations.copilot_adapter import CopilotAdapter
 from integrations.kimi_adapter import KimiAdapter
+from integrations.consumer_integration_core import ConsultationPolicy, ConsumerIntegrationConfig
+from integrations.pecs_lite_runtime_adapter import PECSLiteRuntimeAdapter
 
 
 class DummyTopologyRetriever:
@@ -16,6 +19,35 @@ class ConsumerAdapterIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workspace_root = Path.cwd()
         self.topology_retriever = DummyTopologyRetriever()
+        self.policy_patch = patch.object(
+            ConsumerIntegrationConfig,
+            "load",
+            return_value=ConsultationPolicy(global_enabled=True),
+        )
+        self.policy_patch.start()
+        self.addCleanup(self.policy_patch.stop)
+        self.projection_patch = patch.object(
+            PECSLiteRuntimeAdapter,
+            "build_projection_safe",
+            side_effect=lambda **kwargs: {
+                "canonical_query": {
+                    "consumer": kwargs["query_source"],
+                    "issue": kwargs["query"],
+                    "metadata": {"query_source": kwargs["query_source"]},
+                },
+                "runtime_targets": [],
+            },
+        )
+        self.projection_call = self.projection_patch.start()
+        self.addCleanup(self.projection_patch.stop)
+
+    def assert_consumer_query(self, result, consumer, query):
+        canonical_query = result["canonical_query"]
+        self.assertEqual(canonical_query["consumer"], consumer)
+        self.assertEqual(canonical_query["issue"], query)
+        self.assertEqual(canonical_query["metadata"]["query_source"], consumer)
+        self.assertEqual(self.projection_call.call_args.kwargs["query"], query)
+        self.assertEqual(self.projection_call.call_args.kwargs["query_source"], consumer)
 
     def test_copilot_adapter_uses_pecs_lite_query_source(self):
         adapter = CopilotAdapter(
@@ -34,10 +66,7 @@ class ConsumerAdapterIntegrationTests(unittest.TestCase):
             reasoning_capability_class="very_high",
         )
 
-        self.assertEqual(
-            result.get("projection", {}).get("canonical_query", {}).get("consumer"),
-            "copilot",
-        )
+        self.assert_consumer_query(result, "copilot", "copilot-object")
         self.assertEqual(result.get("adapter"), "copilot")
 
     def test_continue_adapter_uses_pecs_lite_query_source(self):
@@ -57,10 +86,7 @@ class ConsumerAdapterIntegrationTests(unittest.TestCase):
             reasoning_capability_class="very_high",
         )
 
-        self.assertEqual(
-            result.get("projection", {}).get("canonical_query", {}).get("consumer"),
-            "continue",
-        )
+        self.assert_consumer_query(result, "continue", "continue-object")
         self.assertEqual(result.get("adapter"), "continue")
 
     def test_kimi_adapter_uses_pecs_lite_query_source(self):
@@ -80,10 +106,7 @@ class ConsumerAdapterIntegrationTests(unittest.TestCase):
             reasoning_capability_class="very_high",
         )
 
-        self.assertEqual(
-            result.get("projection", {}).get("canonical_query", {}).get("consumer"),
-            "kimi",
-        )
+        self.assert_consumer_query(result, "kimi", "kimi-object")
         self.assertEqual(result.get("adapter"), "kimi")
 
     def test_commandcode_adapter_uses_pecs_lite_query_source(self):
@@ -103,10 +126,7 @@ class ConsumerAdapterIntegrationTests(unittest.TestCase):
             reasoning_capability_class="very_high",
         )
 
-        self.assertEqual(
-            result.get("projection", {}).get("canonical_query", {}).get("consumer"),
-            "commandcode",
-        )
+        self.assert_consumer_query(result, "commandcode", "commandcode-object")
         self.assertEqual(result.get("adapter"), "commandcode")
 
 

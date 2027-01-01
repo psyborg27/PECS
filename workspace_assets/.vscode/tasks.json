@@ -55,6 +55,7 @@
     {
       "label": "PECS: Append Chat Event",
       "type": "shell",
+      "detail": "Appends one chat_event progress summary only; it remains unbound and does not import a full transcript or consume candidate markers.",
       "command": "bash -lc 'cd \"${workspaceFolder}\" && bash .pecs/tools/append_ai_chat_history.sh \"${workspaceFolder}\" --source \"${input:pecsChatSource}\" --message \"${input:pecsChatMessage}\"'",
       "windows": {
         "command": ".\\.pecs\\tools\\append_ai_chat_history.cmd",
@@ -71,6 +72,7 @@
     {
       "label": "PECS: Manual Update Chat History",
       "type": "shell",
+      "detail": "Appends one chat_event progress summary only; it remains unbound and does not import a full transcript or consume candidate markers.",
       "command": "bash -lc 'cd \"${workspaceFolder}\" && bash .pecs/tools/update_ai_chat_history.sh \"${workspaceFolder}\" \"${input:pecsChatSource}\" \"${input:pecsChatMessage}\"'",
       "windows": {
         "command": ".\\.pecs\\tools\\update_ai_chat_history.cmd",

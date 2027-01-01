@@ -1,7 +1,10 @@
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from integrations.kimi_adapter import KimiAdapter
+from integrations.consumer_integration_core import ConsultationPolicy, ConsumerIntegrationConfig
+from integrations.pecs_lite_runtime_adapter import PECSLiteRuntimeAdapter
 
 
 class DummyTopologyRetriever:
@@ -10,6 +13,29 @@ class DummyTopologyRetriever:
 
 
 class KimiAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.policy_patch = patch.object(
+            ConsumerIntegrationConfig,
+            "load",
+            return_value=ConsultationPolicy(global_enabled=True),
+        )
+        self.policy_patch.start()
+        self.addCleanup(self.policy_patch.stop)
+        self.projection_patch = patch.object(
+            PECSLiteRuntimeAdapter,
+            "build_projection_safe",
+            side_effect=lambda **kwargs: {
+                "canonical_query": {
+                    "consumer": kwargs["query_source"],
+                    "issue": kwargs["query"],
+                    "metadata": {"query_source": kwargs["query_source"]},
+                },
+                "runtime_targets": [],
+            },
+        )
+        self.projection_call = self.projection_patch.start()
+        self.addCleanup(self.projection_patch.stop)
+
     def test_kimi_adapter_queries_pecs_lite_with_kimi_source(self):
         adapter = KimiAdapter(
             topology_retriever=DummyTopologyRetriever(),
@@ -27,12 +53,16 @@ class KimiAdapterTests(unittest.TestCase):
             reasoning_capability_class="very_high",
         )
 
-        projection = result.get("projection", {})
+        canonical_query = result["canonical_query"]
         self.assertEqual(
-            projection.get("canonical_query", {}).get("consumer"),
+            canonical_query.get("consumer"),
             "kimi",
-            "Kimi adapter must tag queries with query_source=kimi in the canonical query payload",
+            "Kimi adapter must identify the consumer in the canonical query payload",
         )
+        self.assertEqual(canonical_query["issue"], "test-object")
+        self.assertEqual(canonical_query["metadata"]["query_source"], "kimi")
+        self.assertEqual(self.projection_call.call_args.kwargs["query"], "test-object")
+        self.assertEqual(self.projection_call.call_args.kwargs["query_source"], "kimi")
         self.assertEqual(
             result.get("adapter"),
             "kimi",

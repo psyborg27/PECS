@@ -8,6 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from pecs_pro.persistence_guard import persistence_disabled
+from pecs_pro.secure_fs import ensure_private_dir, private_open
+
 
 class RuntimeTelemetryEmitter:
     """Thread-safe structured runtime telemetry emitter."""
@@ -15,7 +18,8 @@ class RuntimeTelemetryEmitter:
     def __init__(self, workspace_root: Path) -> None:
         self.workspace_root = workspace_root.resolve()
         self.telemetry_dir = self.workspace_root / "telemetry" / "runtime_jsonl"
-        self.telemetry_dir.mkdir(parents=True, exist_ok=True)
+        if not persistence_disabled():
+            ensure_private_dir(self.telemetry_dir)
         timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         self.file_path = self.telemetry_dir / f"pecs_runtime_{timestamp}.jsonl"
         self._lock = threading.Lock()
@@ -28,6 +32,8 @@ class RuntimeTelemetryEmitter:
         file: Optional[str] = None,
         function: Optional[str] = None,
     ) -> None:
+        if persistence_disabled():
+            return
         try:
             frame = inspect.currentframe()
             caller_frame = frame.f_back if frame is not None else None
@@ -48,7 +54,8 @@ class RuntimeTelemetryEmitter:
 
             line = json.dumps(record, ensure_ascii=False, sort_keys=True)
             with self._lock:
-                with self.file_path.open("a", encoding="utf-8") as handle:
+                ensure_private_dir(self.telemetry_dir)
+                with private_open(self.file_path, "a") as handle:
                     handle.write(line + "\n")
                     handle.flush()
                     try:
@@ -79,6 +86,8 @@ def emit_runtime_event(
     function: Optional[str] = None,
     workspace_root: Optional[Path] = None,
 ) -> None:
+    if persistence_disabled():
+        return
     try:
         emitter = get_runtime_telemetry_emitter(workspace_root)
         emitter.emit_runtime_event(

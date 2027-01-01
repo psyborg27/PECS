@@ -28,8 +28,16 @@ class CanonicalConsumerContractTests(unittest.TestCase):
         ]
 
         validations = [CanonicalConsumerContract.validate(payload) for payload in payloads]
-        for validation in validations:
+        for payload, validation in zip(payloads, validations):
             self.assertTrue(validation["valid"], json.dumps(validation, sort_keys=True))
+            self.assertEqual(
+                payload["consumption_boundary"],
+                {
+                    "mode": "advisory_evidence",
+                    "hard_enforcement": False,
+                    "force_edit_destination": False,
+                },
+            )
 
         signatures = [
             tuple(sorted(set(payload.keys()) - {"consumer", "adapter", "canonical_query"}))

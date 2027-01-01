@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
+from integrations.conversation_history import build_index
+from pecs_pro.secure_fs import atomic_write_text, ensure_private_dir
 
 try:
     from continuity.confidence.confidence_model import ConfidenceModel
@@ -178,8 +182,10 @@ def _normalize_chat_history_entries(entries: List[Dict[str, Any]]) -> List[Dict[
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        message = str(entry.get("message", "") or "").strip()
         event_type = str(entry.get("event_type", "") or "").strip().lower()
+        message = str(entry.get("message", "") or "")
+        if event_type != "conversation_turn":
+            message = message.strip()
         if not message and not event_type:
             continue
         source = str(entry.get("source", "") or "").strip().lower()
@@ -211,6 +217,22 @@ def _normalize_chat_history_entries(entries: List[Dict[str, Any]]) -> List[Dict[
         if validation_outcome not in {"accepted", "rejected", "regression", "unresolved", "observed", "unknown"}:
             validation_outcome = "unknown"
 
+        boolean_fields = (
+            "runtime_confirmation_signal",
+            "runtime_effect_confirmed",
+            "unresolved_persistence",
+            "regression_confirmed",
+            "accepted_fix",
+            "rejected_fix",
+            "rollback_after_no_effect",
+            "wrapper_only_mutation",
+        )
+        invalid_boolean_fields = sorted(
+            key for key in boolean_fields
+            if key in correlation
+            and correlation[key] is not None
+            and not isinstance(correlation[key], bool)
+        )
         lowered_message = message.lower()
         persistence_signal = any(token in lowered_message for token in persistence_tokens)
         normalized.append(
@@ -225,6 +247,18 @@ def _normalize_chat_history_entries(entries: List[Dict[str, Any]]) -> List[Dict[
                 "error_ids": error_ids,
                 "result_ids": result_ids,
                 "validation_outcome": validation_outcome,
+                "invalid_boolean_fields": invalid_boolean_fields,
+                "thread_id": entry.get("thread_id", ""),
+                "turn_id": entry.get("turn_id", ""),
+                "message_id": entry.get("message_id", ""),
+                "reply_to_message_id": entry.get("reply_to_message_id", ""),
+                "title": entry.get("title", ""),
+                "role": entry.get("role", ""),
+                "source_complete": entry.get("source_complete"),
+                "source_turn_count": entry.get("source_turn_count"),
+                "text_truncated": entry.get("text_truncated"),
+                "text_hash_scope": entry.get("text_hash_scope"),
+                "source_text_sha256": entry.get("source_text_sha256"),
             }
         )
     normalized.sort(key=lambda item: (item["ts"], item["source"], item["message"]))
@@ -437,7 +471,8 @@ def _build_historical_continuity_summary(
 
 def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
     history_path = workspace_root / ".pecs" / "ai_chat_history.json"
-    entries = _normalize_chat_history_entries(_read_json(history_path, []))
+    entries = [item for item in _normalize_chat_history_entries(_read_json(history_path, []))
+               if item.get("event_type") != "conversation_turn"]
     historical_summary = _build_historical_continuity_summary(entries, workspace_root)
     if not entries:
         return {
@@ -588,6 +623,7 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
                 "validation_reject_count": 0,
                 "validation_regression_count": 0,
                 "validation_unresolved_count": 0,
+                "invalid_boolean_fields": [],
                 "object_error_links": {},
             },
         )
@@ -609,6 +645,7 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
         chain["continuity_confidence"] = round(
             min(1.0, chain["continuity_strength"] + 0.08), 3
         )
+        chain["continuity_confidence_basis"] = "historical_event_count_and_source_diversity"
 
         attempted_locality = str(
             correlation.get("attempted_locality", correlation.get("locality", accepted_locality))
@@ -618,19 +655,23 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
             correlation.get("runtime_authority_candidate", accepted_locality) or accepted_locality
         )
 
-        runtime_effect_confirmed_raw = correlation.get("runtime_effect_confirmed", None)
+        runtime_effect_confirmed_raw = correlation.get("runtime_effect_confirmed")
         if runtime_effect_confirmed_raw is None:
-            runtime_effect_confirmed_raw = correlation.get("runtime_confirmation_signal", None)
+            runtime_effect_confirmed_raw = correlation.get("runtime_confirmation_signal")
         runtime_effect_confirmed = (
-            bool(runtime_effect_confirmed_raw)
-            if runtime_effect_confirmed_raw is not None
+            runtime_effect_confirmed_raw
+            if isinstance(runtime_effect_confirmed_raw, bool)
             else None
+        )
+        chain["invalid_boolean_fields"] = sorted(
+            set(chain.get("invalid_boolean_fields", []))
+            | set(entry.get("invalid_boolean_fields", []))
         )
 
         if bool(entry.get("persistence_signal", False)):
             chain["persistence_signal_count"] = int(chain.get("persistence_signal_count", 0)) + 1
 
-        if bool(correlation.get("unresolved_persistence", False)):
+        if correlation.get("unresolved_persistence") is True:
             chain["persistence_signal_count"] = int(chain.get("persistence_signal_count", 0)) + 1
 
         validation_outcome = str(entry.get("validation_outcome", "unknown") or "unknown")
@@ -659,12 +700,12 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
         ownership_ambiguity = float(correlation.get("ownership_ambiguity", 0.0) or 0.0)
         runtime_activity_density = correlation.get("runtime_activity_density", None)
         historical_retention_signal = correlation.get("historical_retention_signal", None)
-        wrapper_only_mutation = bool(correlation.get("wrapper_only_mutation", False))
+        wrapper_only_mutation = correlation.get("wrapper_only_mutation") is True
 
         derived_evidence = archaeology.derive_locality_authority_evidence(
             attempted_locality=attempted_locality,
             runtime_authority_candidate=runtime_authority_candidate,
-            runtime_effect_confirmed=runtime_effect_confirmed,
+            runtime_effect_confirmed=None,
             persistence_signal_count=persistence_signal_count,
             duplicate_lineage_count=1 if duplicate_shadow > 0.5 else 0,
             wrapper_only_mutation=wrapper_only_mutation,
@@ -682,9 +723,7 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
             duplicate_shadow_suspicion=float(
                 derived_evidence.get("duplicate_shadow_suspicion", 0.0)
             ),
-            runtime_confirmation_weight=(
-                1.0 if runtime_effect_confirmed is True else 0.0
-            ),
+            runtime_confirmation_weight=0.0,
             continuity_survivability_confidence=float(
                 derived_evidence.get("continuity_survivability_confidence", 0.0)
             ),
@@ -701,6 +740,16 @@ def _build_engineering_continuity_state(workspace_root: Path) -> Dict[str, Any]:
         chain["attempted_locality"] = attempted_locality
         chain["runtime_authority_candidate"] = runtime_authority_candidate
         chain["runtime_effect_confirmed"] = runtime_effect_confirmed
+        # These values remain historical observations; they do not establish
+        # verified runtime execution or validation authority.
+        chain["runtime_effect_confirmed_source"] = (
+            "source_reported" if runtime_effect_confirmed_raw is not None else None
+        )
+        chain["validation_outcome_source"] = "source_reported"
+        chain["validation_accept_count_source"] = "source_reported"
+        chain["validation_reject_count_source"] = "source_reported"
+        chain["outcome_source"] = "source_reported"
+        chain["independent_verification"] = "not_established"
         chain["unresolved_persistence"] = bool(
             derived_evidence.get("unresolved_persistence", False)
         )
@@ -1132,7 +1181,23 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> bool:
         except Exception:
             pass
 
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    ensure_private_dir(path.parent)
+    fd, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.exists():
+            os.chmod(temporary, path.stat().st_mode)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
     return True
 
 
@@ -1150,14 +1215,14 @@ def _write_markdown(path: Path, lines: List[str]) -> bool:
         if normalized_existing == normalized_new:
             return False
 
-    path.write_text(body, encoding="utf-8")
+    atomic_write_text(path, body)
     return True
 
 
 def export_workspace_continuity(workspace_root: Path) -> Dict[str, Any]:
     artifact_dir = workspace_root / ARTIFACT_DIR
     continuity_dir = workspace_root / CONTINUITY_DIR
-    continuity_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(continuity_dir)
 
     topology_compact = _read_json(artifact_dir / "topology_compact.json", {})
     locality_index = _read_json(artifact_dir / "locality_index.json", {})
@@ -1205,6 +1270,9 @@ def export_workspace_continuity(workspace_root: Path) -> Dict[str, Any]:
     )
 
     engineering_continuity_state = _build_engineering_continuity_state(workspace_root)
+    conversation_index = build_index(_normalize_chat_history_entries(
+        _read_json(workspace_root / ".pecs" / "ai_chat_history.json", [])
+    ))
     divergence_evidence = _build_divergence_evidence(
         active_context if isinstance(active_context, dict) else {},
         compact_bundle if isinstance(compact_bundle, dict) else {},
@@ -1395,6 +1463,7 @@ def export_workspace_continuity(workspace_root: Path) -> Dict[str, Any]:
         continuity_dir / "engineering_continuity_state.json",
         engineering_continuity_state,
     )
+    _write_json(continuity_dir / "conversation_history_index.json", conversation_index)
     _write_json(
         continuity_dir / "continuity_hydration_report.json",
         hydration_report,
@@ -1407,6 +1476,7 @@ def export_workspace_continuity(workspace_root: Path) -> Dict[str, Any]:
         "engineering_continuity_state": str(
             continuity_dir / "engineering_continuity_state.json"
         ),
+        "conversation_history_index": str(continuity_dir / "conversation_history_index.json"),
         "continuity_hydration_report": str(
             continuity_dir / "continuity_hydration_report.json"
         ),

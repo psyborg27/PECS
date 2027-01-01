@@ -1,0 +1,12 @@
+{
+  "schema": "pecs.autotoc.projection-baseline.v1",
+  "baseline_id": "PECS-AUTOTOC-PROJECTION-BASELINE-V1",
+  "purpose": "Diagnostic test input only; excluded from retrieval evidence and continuity authority.",
+  "created_at_utc": "2026-09-28T19:41:00Z",
+  "queries": [
+    {"id": "D1", "text": "In the PDF workspace, clicks on the floating L-shaped side control sometimes reach the document instead of the control. Trace the ownership and event-routing path responsible for that behavior."},
+    {"id": "D2", "text": "In the PDF workspace, the L-shaped navigation area renders inconsistently with page thumbnails during resize and scrolling. Identify the rendering and thumbnail-interaction path involved."},
+    {"id": "D3", "text": "After changing an annotation or highlight selection in the PDF workspace, the navigator appears in the wrong toolbar region. Identify the ownership and placement wiring involved."},
+    {"id": "D4", "text": "Add a Kubernetes cluster autoscaler policy for GPU workloads across multiple cloud regions."}
+  ]
+}

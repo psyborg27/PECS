@@ -120,14 +120,12 @@ All commands support:
 
 Instructs Copilot to:
 
-1. Check PECS artifacts first:
-   - `.pecs/active_context.json`
-   - `.pecs/compact_bundle.json`
-   - `.pecs/locality_index.json`
+1. Resolve the actual task and consult PECS with a concise, task-specific
+   locality question before broad repository exploration.
 
-2. Use PECS for context narrowing
+2. Use PECS output as candidate context and verify it against current source
 
-3. Fall back to repository search
+3. Expand to targeted repository search when task evidence leaves a material gap
 
 4. Respect ownership continuity
 

@@ -11,7 +11,21 @@ priority: 100
 # Mandated pre-reasoning workflow
 # PECS INSTRUCTIONS START
 #
-# PECS is the authoritative engineering context provider for this workspace.
+# PECS is the authoritative provider of workspace-continuity records and
+# candidate evidence; locality recommendations are advisory, not edit decisions.
+#
+# Resolve the actual engineering task from the current conversation and
+# already-established context, such as an agreed plan, issue, or verified
+# implementation state. Do not infer a task from a generic request to continue
+# or unrelated history. If materially different tasks remain plausible, ask
+# the user before consulting.
+#
+# Construct a concise locality question from substantiated task facts: the
+# objective or defect, observed and expected behavior, relevant subsystem, and
+# any already-verified anchors or relationships. Do not forward the entire
+# prompt or transcript, procedural requirements, or unrelated context. For an
+# attachment, read the actual content; never forward an attachment placeholder.
+# Ask the user if needed attachment content is unavailable.
 #
 # Before ANY:
 # - repository reasoning
@@ -24,13 +38,11 @@ priority: 100
 #
 # execute:
 #
-#     pecs consult . \
-#         --query "<complete original user prompt>" \
+#     ./.pecs/run_pecs.sh consult . \
+#         --query "<concise task-specific locality question>" \
 #         --source continue \
-#         --profile small
-#
-# The `<complete original user prompt>` must be forwarded unchanged. Do not
-# summarize, rewrite, shorten, extract keywords, or build a search query from it.
+#         --profile small \
+#         --response-view locality_card.v3
 #
 # Read the complete PECS response. Attempt to use the returned engineering
 # context.
@@ -52,9 +64,9 @@ priority: 100
 # Every engineering response MUST begin with:
 # - PECS Query
 # - PECS Response Summary
-# - PECS Decision: USED | NOT USED
+# - PECS Evidence Use: USED | NOT USED
 #
-# If NOT USED, state the rejection reason.
+# If NOT USED, state why the projection was not used as locality evidence.
 # Valid rejection reasons include:
 # - no relevant runtime targets
 # - insufficient locality
@@ -62,17 +74,34 @@ priority: 100
 # - PECS unavailable
 # - confidence insufficient
 #
-# ONLY AFTER rejecting PECS may the consumer perform normal repository
-# exploration.
+# After PECS returns, verify cited candidates with targeted source inspection.
+# Broaden exploration for missing, weak, incomplete, or contradicted evidence;
+# rejecting PECS is not a prerequisite.
 #
 # Consumers MUST NOT:
 # - inspect PECS artifacts
-# - reconstruct locality
-# - reconstruct topology
-# - infer runtime ownership independently when PECS is accepted
+# - treat a candidate's rank or source location as a confirmed edit locality
+# - rebuild PECS topology artifacts independently
+# - treat a PECS locality candidate as a confirmed edit location
 #
 # PECS is the public API. The internal contents of .pecs are implementation
 # details.
+#
+# Verify each candidate against current source, callers and requested behavior.
+# Structural-relevance scores are not probabilities or edit thresholds: lower
+# support calls for corroboration rather than automatic rejection, and higher
+# support still requires source verification. Missing runtime/history is
+# unknown; workspace-level history is not candidate-bound confirmation.
+#
+# Report independent source and caller verification separately. If it identifies
+# a different locality, name that verified location and evidence without
+# attributing it to PECS.
+#
+# The chat-history append helper stores conversation text, not
+# candidate-specific method verification or source-hash-bound acceptance. Do
+# not treat it as structured candidate feedback or invent feedback fields.
+# Report failed retrieval or integrity status accurately; do not treat it as
+# usable locality evidence or as an engineering decision.
 #
 # For the full canonical protocol, see `.pecs/PECS_CONSUMER_PROTOCOL.md`.
 #
@@ -80,9 +109,9 @@ priority: 100
 
 # Behavior
 behavior:
-  pre_processing: "Execute pecs consult before any search"
-  context_narrowing: "Use PECS locality index to filter results after PECS returns"
-  fallback: "Repository search only if PECS insufficient or unavailable"
+  pre_processing: "Resolve the actual engineering task, then execute pecs consult with a concise task-specific locality question before broad repository exploration"
+  context_narrowing: "Query only with substantiated task facts; use candidates to bound initial inspection, then verify current source and callers"
+  fallback: "Ask the user if the task is materially ambiguous; expand inspection only when task evidence leaves a material gap, and corroborate low support rather than rejecting candidates by score alone"
   ignore_patterns:
     - "**/backup/**"
     - "**/debug/**"
@@ -93,10 +122,11 @@ behavior:
 
 # Documentation
 documentation:
-  overview: "This rule enforces pecs consult before any workspace search. See the PECS INSTRUCTIONS section above."
+  overview: "Resolve the task before consulting PECS; construct a concise locality query from supported task facts, then verify candidates in current source. See the PECS INSTRUCTIONS section above."
   protocol_reference: ".pecs/PECS_CONSUMER_PROTOCOL.md"
   precedence:
-    - "PECS projection"
-    - "Runtime workspace targets"
-    - "Execution locality"
-    - "Filesystem search"
+    - "Resolved user task and supporting conversation context"
+    - "PECS candidate evidence"
+    - "Current source and caller verification"
+    - "Runtime observations when explicitly present"
+    - "Broader filesystem search when needed"

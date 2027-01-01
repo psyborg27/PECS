@@ -5,6 +5,7 @@ include requirements.txt
 include pecs_pro_v_2_e_15_architecture_and_module_reference.md
 
 recursive-include workspace_assets *
+graft workspace_assets/.pecs
 recursive-include workspace_assets .github*
 recursive-include workspace_assets .continue*
 recursive-include workspace_assets .pecs*
@@ -14,6 +15,7 @@ recursive-include continuity *.py
 recursive-include execution_graph *.py
 recursive-include exports *.py
 recursive-include integrations *.py
+recursive-include integrations/vscode_access_extension *.js *.json *.md
 recursive-include runtime *.py
 recursive-include topology *.py
 recursive-include validation *.py

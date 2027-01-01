@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from pecs_pro.secure_fs import ensure_private_dir, private_open
+
 from .runtime_activation_events import (
     RuntimeActivationEvent,
     build_event,
@@ -16,7 +18,7 @@ class RuntimeActivationLogger:
 
     def __init__(self, artifact_dir: Path, max_events: int = 300) -> None:
         self.artifact_dir = artifact_dir
-        self.artifact_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.artifact_dir)
         self.event_path = artifact_dir / "runtime_activation.jsonl"
         self.max_events = max_events
 
@@ -40,7 +42,8 @@ class RuntimeActivationLogger:
         if len(lines) > self.max_events:
             lines = lines[-self.max_events :]
 
-        self.event_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with private_open(self.event_path, "w") as handle:
+            handle.write("\n".join(lines) + "\n")
 
     def read_events(self) -> List[Dict[str, object]]:
         events: List[Dict[str, object]] = []

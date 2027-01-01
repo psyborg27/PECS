@@ -1,0 +1,41 @@
+{
+  "name": "pecs-access-tracker",
+  "displayName": "PECS Access Tracker",
+  "description": "Records workspace file and active-range access signals in PECS continuity history.",
+  "version": "0.1.0",
+  "publisher": "pecs",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["*"],
+  "main": "./extension.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "PECS Access Tracker",
+      "properties": {
+        "pecs.accessTracking.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record workspace source-file open and active-range events in PECS chat history."
+        },
+        "pecs.accessTracking.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python executable used to run the installed PECS history writer."
+        },
+        "pecs.accessTracking.selectionDebounceMs": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 0,
+          "maximum": 60000,
+          "description": "Suppress repeated identical active-range events within this interval."
+        }
+      }
+    }
+  }
+}

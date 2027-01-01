@@ -24,7 +24,8 @@ Fields:
 - `engineering_continuity_used`: boolean
 - `consulted_artifacts`: string[]
 - `missing_artifacts`: string[]
-- `artifact_writes`: integer
+- `artifact_writes`: integer (PECS continuity artifacts; excludes the separate diagnostic consultation log)
+- `forensic_diagnostic`: object (diagnostic log path, persistence status and size)
 - `validation_state`: string
 - `fallback_reason`: string
 - `reason`: string
@@ -54,7 +55,21 @@ Example:
 
 ## PECS Query Schema
 
-PECS Query is the consumer request message.
+PECS Query is a concise, task-specific locality question constructed by the
+consumer after resolving the actual engineering task from available
+conversation and established context. It is not necessarily the raw user
+message or a full transcript. Include only substantiated details that help
+locate relevant candidates, such as the objective or defect, observed and
+expected behavior, subsystem, and already-verified anchors or relationships.
+If the task remains materially ambiguous, ask the user before consulting. Read
+the actual content of referenced attachments; never forward an attachment
+placeholder.
+
+Preserve distinctive symptom wording when it may help retrieve relevant
+history. The submitted query is a discovery input, not a user-source message;
+user reactions, edit outcomes, and workspace-role claims require attribution to
+the underlying cited conversation record. The original conversation remains
+available to history ingestion and audit independently of the query wording.
 
 Fields:
 - `query_id`: string

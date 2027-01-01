@@ -56,6 +56,52 @@ Formula: `fused_score = sum(weight[tier] * tier_score[tier])`
 
 Each ranked file includes `tier_scores`, `tier_sources`, `provenance`, and `fused_score`.
 
+## Candidate-bound conversation context
+
+The shared projection adapter may attach sourced conversation records to a
+candidate only when the imported event explicitly names that candidate's exact
+node ID. Each compact record retains its source pointers, source-reported
+outcome, code-hash currentness, and `independent_verification` state. A prior
+edit, approval, or reported outcome does not establish functional success.
+
+For a candidate-linked event, the history projection can include at most two
+adjacent transcript-message pointers as selective-drill-down context. Explicit
+`reply_to_message_id` links are labeled separately from chronological adjacency;
+both retain uncertainty and explicitly leave causal attribution unestablished.
+Context messages are not copied as candidate evidence, do not alter ranking,
+and carry no inferred outcome. Consumers can retrieve the cited thread through
+the history-audit API. Missing or partial history remains visible as coverage
+state, not evidence that no decision or reaction exists.
+
+User-reported current failures are distinct from regressions. A `failure_report`
+records that the user says an operation currently fails (for example, “OpenCV
+fails to detect the TOC”); it does not imply that the behavior previously
+worked. `regression_report` remains reserved for wording that indicates breakage
+of previously working behavior. Both remain source-reported, candidate linkage
+may be unbound or inferred, and causality/independent verification remain
+unestablished unless separate evidence supplies them. When a user message has a
+short authored request followed by timestamped diagnostic logs, only the
+authored preface is eligible for reaction/adjective extraction; the complete
+original message remains available through its source pointer.
+
+Timestamped `chat_event` records are separately indexed as consumer progress
+summaries. Query-related summaries may be surfaced as optional progress notes
+with their `.pecs/ai_chat_history.json` event ID and text hash. They are not
+conversation episodes, native chat-message links, user feedback, candidate
+identity, or proof of a code change or outcome. These records remain unbound;
+candidate identity requires transcript records with the exact exporter ID and
+explicit consumer marker. Ordinary compact projections may show at most one
+such note, and it can be omitted to preserve the response cap.
+
+Structural candidate evidence is also bounded locally: each evidence source
+retains one matched-value sample, each match up to one compact relation
+reference, each candidate up to two incident-edge summaries, and each candidate
+source provenance map up to four candidate/producer object records. Full counts
+and truncation flags accompany these samples; matched query concepts remain
+separately visible. Artifact hashes, producer identities, and edge IDs preserve
+provenance for follow-up queries without repeating full graph metadata in every
+candidate card.
+
 ## Deterministic Guarantees
 
 - Fixed weights.

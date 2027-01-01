@@ -4,7 +4,8 @@ Install PECS and bootstrap a Windows workspace interactively.
 #>
 [CmdletBinding()]
 param(
-    [string]$WorkspaceRoot = ''
+    [string]$WorkspaceRoot = '',
+    [string]$McpServiceRoot = ''
 )
 
 Set-StrictMode -Version Latest
@@ -14,9 +15,7 @@ $RepoRoot = Split-Path -Path $MyInvocation.MyCommand.Path -Parent
 
 function Throw-InstallerError {
     param([string]$Message)
-    Write-Error $Message
-    Write-Error 'Copy the full error output, include OS/version, branch name, and report the issue on GitHub.'
-    exit 1
+    throw $Message
 }
 
 function Resolve-WorkspaceRoot {
@@ -25,8 +24,8 @@ function Resolve-WorkspaceRoot {
         return $null
     }
     try {
-        $resolved = Resolve-Path -Path $PathValue -ErrorAction Stop
-        if (-not (Test-Path $resolved.Path -PathType Container)) {
+        $resolved = Resolve-Path -LiteralPath $PathValue -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $resolved.Path -PathType Container)) {
             return $null
         }
         return $resolved.Path
@@ -36,31 +35,30 @@ function Resolve-WorkspaceRoot {
 }
 
 function Prompt-WorkspaceRoot {
+    param([string]$PathValue)
+
     while ($true) {
-        if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
-            $WorkspaceRoot = Read-Host 'Enter the target workspace root path'
+        if ([string]::IsNullOrWhiteSpace($PathValue)) {
+            $PathValue = Read-Host 'Enter the target workspace root path'
         }
 
-        $resolved = Resolve-WorkspaceRoot -PathValue $WorkspaceRoot
+        $resolved = Resolve-WorkspaceRoot -PathValue $PathValue
         if (-not $resolved) {
-            Write-Host "Workspace does not exist or is not a folder: $WorkspaceRoot" -ForegroundColor Yellow
-            $WorkspaceRoot = ''
+            Write-Host "Workspace does not exist or is not a folder: $PathValue" -ForegroundColor Yellow
+            $PathValue = ''
             continue
         }
 
-        $WorkspaceRoot = $resolved
         try {
-            $pecsDir = Join-Path -Path $WorkspaceRoot -ChildPath '.pecs'
-            if (-not (Test-Path $pecsDir)) {
-                New-Item -ItemType Directory -Path $pecsDir -Force | Out-Null
-            }
+            $pecsDir = Join-Path -Path $resolved -ChildPath '.pecs'
+            [System.IO.Directory]::CreateDirectory($pecsDir) | Out-Null
         } catch {
-            Write-Host "Workspace path is not writable or .pecs cannot be created: $WorkspaceRoot" -ForegroundColor Red
-            $WorkspaceRoot = ''
+            Write-Host "Workspace path is not writable or .pecs cannot be created: $resolved" -ForegroundColor Red
+            $PathValue = ''
             continue
         }
 
-        return
+        return $resolved
     }
 }
 
@@ -68,46 +66,47 @@ function Confirm-PecsVisibility {
     while ($true) {
         $answer = Read-Host 'Is the .pecs folder visible in the workspace explorer? [y/N]'
         switch ($answer.ToLower()) {
-            'y' { return }
-            'yes' { return }
-            'n' { 
-                $WorkspaceRoot = Read-Host 'Please re-enter the correct workspace root path'
-                if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
-                    Throw-InstallerError 'Installer aborted by user.'
-                }
-                Prompt-WorkspaceRoot
-                continue
-            }
-            default {
-                Write-Host 'Please answer y or n.' -ForegroundColor Yellow
-            }
+            'y' { return $true }
+            'yes' { return $true }
+            'n' { return $false }
+            'no' { return $false }
+            default { Write-Host 'Please answer y or n.' -ForegroundColor Yellow }
         }
     }
 }
 
-$WorkspaceRoot = Resolve-WorkspaceRoot -PathValue $WorkspaceRoot
-Prompt-WorkspaceRoot
-
-$pecsDir = Join-Path -Path $WorkspaceRoot -ChildPath '.pecs'
-Write-Host "Created or verified .pecs folder: $pecsDir"
-Confirm-PecsVisibility
-
-$pythonCommand = (Get-Command python3 -ErrorAction SilentlyContinue).Source
-if (-not $pythonCommand) {
-    $pythonCommand = (Get-Command python -ErrorAction SilentlyContinue).Source
+while ($true) {
+    $WorkspaceRoot = Prompt-WorkspaceRoot -PathValue $WorkspaceRoot
+    $pecsDir = Join-Path -Path $WorkspaceRoot -ChildPath '.pecs'
+    Write-Host "Created or verified .pecs folder: $pecsDir"
+    if (Confirm-PecsVisibility) { break }
+    $WorkspaceRoot = Read-Host 'Re-enter the workspace root path, or press Enter to cancel'
+    if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
+        Throw-InstallerError 'Installer cancelled.'
+    }
 }
-if (-not $pythonCommand) {
-    $pythonCommand = (Get-Command py -ErrorAction SilentlyContinue).Source
+
+$python = $null
+foreach ($name in @('python3', 'python', 'py')) {
+    $python = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($python) { break }
 }
-if (-not $pythonCommand) {
+if (-not $python) {
     Throw-InstallerError 'Python is not available on PATH. Install Python 3 or ensure python/py is in PATH.'
 }
+$pythonCommand = $python.Source
 
 $workspaceArgs = @('bootstrap-workspace', $WorkspaceRoot, '--repo-root', $RepoRoot, '--upgrade')
+if (-not [string]::IsNullOrWhiteSpace($McpServiceRoot)) {
+    $workspaceArgs += @('--mcp-service-root', $McpServiceRoot)
+}
 Write-Host "Bootstrapping workspace: $WorkspaceRoot"
-Push-Location -Path $RepoRoot
+Push-Location -LiteralPath $RepoRoot
 try {
     & $pythonCommand -m workspace_bridge_cli @workspaceArgs
+    if ($LASTEXITCODE -ne 0) {
+        Throw-InstallerError "Workspace bootstrap exited with code $LASTEXITCODE."
+    }
     Write-Host 'Workspace bootstrap completed successfully.'
     Write-Host "Verify with: & $pythonCommand -m workspace_bridge_cli status '$WorkspaceRoot'"
 } catch {

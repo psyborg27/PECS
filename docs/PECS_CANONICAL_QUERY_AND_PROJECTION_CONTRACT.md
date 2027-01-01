@@ -6,6 +6,8 @@ This document defines the single canonical PECS query contract and the correspon
 It is consumer-agnostic: the contract is independent of Copilot, Continue, Kimi, and CommandCode.
 The contract is compatible with the current PECS-PRO and PECS-LITE architecture and does not redesign the architecture.
 
+> **Current MCP wire contract:** This profile document is an architectural query/profile reference, not a description of every response's concrete JSON shape. MCP clients should explicitly request `response_view: "locality_card.v3"` for the current compact, evidence-backed locality projection, as specified in [the MCP integration contract](integrations/PECS_MCP.md). The default `consumer_summary.v1` and the v1/v2 response shapes remain available for compatibility. Scores are comparative evidence indicators, not probabilities or acceptance decisions; static routes, runtime observations, chat reports, and independent outcomes remain separate evidence axes.
+
 ## Part 1 — Canonical Query Contract
 
 ### Contract shape

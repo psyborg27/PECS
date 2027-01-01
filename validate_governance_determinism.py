@@ -46,9 +46,6 @@ class GovernanceDeterminismValidator:
 
     def sys_path_setup(self):
         """Configure sys.path for imports."""
-        pecs_lite_path = self.workspace_root / "PECS_LITE v2" / "pecs_lite v2"
-        if str(pecs_lite_path) not in sys.path:
-            sys.path.insert(0, str(pecs_lite_path))
         if str(self.workspace_root) not in sys.path:
             sys.path.insert(0, str(self.workspace_root))
 

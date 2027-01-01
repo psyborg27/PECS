@@ -7,13 +7,17 @@ import importlib.metadata
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from pecs_pro.persistence_guard import strict_no_write
 
 from dataclasses import asdict
 from pecs_pro.install_workspace_integration import (
@@ -22,7 +26,11 @@ from pecs_pro.install_workspace_integration import (
     read_registered_workspaces,
     validate_dependencies,
 )
-from pecs_pro.upgrade_workspace_pipeline import UpgradeWorkspacePipeline
+from pecs_pro.upgrade_workspace_pipeline import (
+    UpgradeWorkspacePipeline,
+    retire_obsolete_workspace_assets,
+)
+from pecs_pro.secure_fs import atomic_write_text, ensure_private_dir, private_open
 from pecs_pro.workspace_assets_manager import WorkspaceAssetsManager
 
 logger = logging.getLogger(__name__)
@@ -42,9 +50,9 @@ def _workspace_has_existing_assets(workspace_root: Path) -> bool:
 
 
 def _append_bounded_jsonl(path: Path, record: Dict[str, Any], max_records: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     payload = json.dumps(record, ensure_ascii=True, sort_keys=True)
-    with path.open("a", encoding="utf-8") as handle:
+    with private_open(path, "a") as handle:
         handle.write(payload + "\n")
 
     if max_records <= 0:
@@ -59,7 +67,11 @@ def _append_bounded_jsonl(path: Path, record: Dict[str, Any], max_records: int) 
         return
 
     trimmed = lines[-max_records:]
-    path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(trimmed) + "\n")
+
+
+def _write_cli_output(path: Path, contents: str) -> None:
+    atomic_write_text(path, contents)
 
 
 def _new_stable_id() -> str:
@@ -396,6 +408,364 @@ def _cmd_observe_projection_daemon(args: argparse.Namespace) -> None:
     )
 
 
+def _cmd_history_audit(args: argparse.Namespace) -> None:
+    from integrations.pecs_service_facade import PECSServiceFacade
+    result = PECSServiceFacade(str(Path(args.workspace_root).resolve())).history_audit(
+        query=args.query, thread_ids=args.thread_id, limit=args.limit,
+        offset=args.offset, full_text=args.full_text)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def _source_identity_diagnostic(workspace_root: Path, projection: Dict[str, Any],
+                                trace_source_ids: List[str]) -> Dict[str, Any]:
+    """Trace requested identities across same-run candidate lanes only."""
+    manifest = projection.get("source_candidate_manifest", [])
+    manifest = manifest if isinstance(manifest, list) else []
+    lanes: Dict[str, List[Any]] = {}
+    lanes["source_candidate_manifest"] = manifest
+    for lane in (
+        "source_candidates", "runtime_targets", "advisory_localities",
+        "nested_source_candidates",
+    ):
+        rows = projection.get(lane, [])
+        lanes[lane] = rows if isinstance(rows, list) else []
+
+    def details(row: Any) -> Dict[str, Any]:
+        if not isinstance(row, dict):
+            return {}
+        pointer = row.get("source_pointer")
+        pointer = pointer if isinstance(pointer, dict) else {}
+        candidate_id = str(
+            row.get("candidate_id") or row.get("node_id")
+            or pointer.get("node_id") or ""
+        )
+        aliases = row.get("candidate_aliases")
+        checks = row.get("validation_checks")
+        checks = checks if isinstance(checks, dict) else {}
+        evidence = row.get("source_behavior_evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        roles = row.get("candidate_roles")
+        actions = row.get("matched_functional_actions")
+        subjects = row.get("matched_functional_subjects")
+        concepts = row.get("matched_query_concepts")
+        context_dimensions = row.get("matched_context_dimensions")
+        graph_support = row.get("same_scope_graph_support")
+        lightweight = row.get("lightweight_evidence")
+        lightweight = lightweight if isinstance(lightweight, dict) else {}
+
+        def recorded(value: Any, key_present: bool) -> Dict[str, Any]:
+            if not key_present:
+                return {"state": "not_recorded", "value": None}
+            return {"state": "available", "value": value}
+
+        integrity = row.get("integrity")
+        source_currentness = row.get("source_currentness")
+        if integrity in {"pass", "fail"}:
+            validation_state = str(integrity)
+        elif checks.get("current_source_identity") in {"pass", "fail"}:
+            validation_state = str(checks["current_source_identity"])
+        elif row.get("materialization_state") == "unvalidated_deferred":
+            validation_state = "not_reached"
+        else:
+            validation_state = "unknown"
+
+        lexical_score = row.get("lightweight_score")
+        if lexical_score is None:
+            lexical_score = lightweight.get("matched_concept_count")
+        behavior_state = evidence.get("state")
+        behavior_effective = (
+            behavior_state == "supported" if behavior_state is not None else None
+        )
+        return {
+            "candidate_id": candidate_id or None,
+            "candidate_aliases": list(aliases) if isinstance(aliases, list) else None,
+            "file": str(row.get("file") or row.get("file_path") or pointer.get("file") or ""),
+            "symbol": str(
+                row.get("symbol_name") or row.get("probable_method")
+                or row.get("method_name") or row.get("symbol") or ""
+            ),
+            "sha256": str(row.get("source_sha256") or pointer.get("source_sha256") or ""),
+            "line_range": row.get("line_range") or pointer.get("line_range"),
+            "materialization_state": row.get("materialization_state") or "not_recorded",
+            "validation": {
+                "state": validation_state,
+                "integrity": integrity if integrity in {"pass", "fail"} else "unknown",
+                "source_currentness": source_currentness or "unknown",
+                "current_source_identity": checks.get("current_source_identity", "not_recorded"),
+            },
+            "manifest_rank_features": {
+                "contextual_behavior": {
+                    "state": behavior_state or "not_recorded",
+                    "effective_sort_value": behavior_effective,
+                },
+                "same_scope_graph_support": {
+                    **recorded(graph_support, isinstance(graph_support, bool)),
+                    "effective_sort_value": graph_support if isinstance(graph_support, bool) else None,
+                },
+                "nested_copy_role": {
+                    **recorded(
+                        "nested_workspace_copy" in roles if isinstance(roles, list) else None,
+                        isinstance(roles, list),
+                    ),
+                    "effective_sort_value": (
+                        "nested_workspace_copy" in roles if isinstance(roles, list) else None
+                    ),
+                },
+                "functional_actions": {
+                    **recorded(actions, isinstance(actions, list)),
+                    "effective_match_count": len(actions) if isinstance(actions, list) else None,
+                },
+                "functional_subjects": {
+                    **recorded(subjects, isinstance(subjects, list)),
+                    "effective_match_count": len(subjects) if isinstance(subjects, list) else None,
+                },
+                "lexical_context": {
+                    "state": "available" if (
+                        isinstance(concepts, list) and isinstance(context_dimensions, list)
+                    ) else "not_recorded",
+                    "lightweight_score": lexical_score,
+                    "matched_concepts": concepts if isinstance(concepts, list) else None,
+                    "matched_context_dimensions": (
+                        context_dimensions if isinstance(context_dimensions, list) else None
+                    ),
+                },
+            },
+        }
+
+    workspace_path = str(workspace_root.resolve()).replace("\\", "/").rstrip("/")
+
+    def workspace_relative(path: str) -> str:
+        normalized = path.replace("\\", "/")
+        prefix = workspace_path + "/"
+        if normalized.startswith(prefix):
+            return normalized[len(prefix):]
+        return normalized.removeprefix("./")
+
+    def matches(identity: str, rows: List[Any]) -> List[tuple[int, Dict[str, Any]]]:
+        requested, separator, digest = identity.partition("|")
+        expected_path, sep, expected_symbol = requested.rpartition("::")
+        if not sep:
+            expected_path, expected_symbol = "", requested
+        expected_path = workspace_relative(expected_path)
+        expected_symbol = expected_symbol.rsplit(".", 1)[-1].casefold()
+        found = []
+        for index, row in enumerate(rows, 1):
+            item = details(row)
+            if not item:
+                continue
+            actual_symbol = item["symbol"].rsplit(".", 1)[-1].casefold()
+            actual_path = workspace_relative(item["file"])
+            path_matches = not expected_path or actual_path == expected_path
+            hash_matches = not separator or item["sha256"].casefold() == digest.casefold()
+            if expected_symbol and actual_symbol == expected_symbol and path_matches and hash_matches:
+                found.append((index, item))
+        return found
+
+    compact = (
+        projection.get("human_readable_projection")
+        or projection.get("projection_card")
+        or projection.get("compact_projection")
+        or ""
+    )
+    compact_text = compact if isinstance(compact, str) else json.dumps(compact, ensure_ascii=False)
+    compact_lines = compact_text.replace("\\", "/").splitlines()
+
+    trace: Dict[str, Any] = {
+        "opt_in": True,
+        "scope": "same_run_projection",
+        "workspace_root": str(workspace_root.resolve()),
+        "identities": {},
+    }
+
+    for identity in trace_source_ids[:10]:
+        manifest_hits = matches(identity, manifest)
+        lane_hits = {
+            lane: matches(identity, rows)
+            for lane, rows in lanes.items()
+        }
+        present_lanes = {
+            lane: hits for lane, hits in lane_hits.items() if hits
+        }
+        discovery_hits = manifest_hits or [
+            hit for hits in present_lanes.values() for hit in hits
+        ]
+        if discovery_hits:
+            discovery = {
+                "identity": identity, "rank": None, "disposition": "retained",
+                "evidence": [
+                    {"collection": "source_candidate_manifest", **manifest_hits[0][1]}
+                    if manifest_hits else
+                    {"collection": next(iter(present_lanes)), **discovery_hits[0][1]}
+                ],
+                "reason": "identity is present in same-run manifest or candidate lane",
+            }
+        else:
+            discovery = {
+                "identity": identity, "rank": None, "disposition": "not_retained",
+                "evidence": [],
+                "reason": "identity is absent from the returned same-run manifest and candidate lanes",
+            }
+
+        if manifest_hits:
+            manifest_rank, manifest_item = manifest_hits[0]
+            ordering = {
+                "identity": identity,
+                "rank": manifest_item.get("manifest_rank") or manifest_rank,
+                "disposition": "retained", "evidence": [manifest_item],
+                "reason": "rank is this run's one-based source-manifest position",
+            }
+            declared_state = manifest_item.get("materialization_state")
+            source_lane_hits = lane_hits["source_candidates"] or lane_hits["nested_source_candidates"]
+            if source_lane_hits:
+                materialization = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": "materialized",
+                    "evidence": [{"collection": (
+                        "source_candidates" if lane_hits["source_candidates"]
+                        else "nested_source_candidates"
+                    ), **source_lane_hits[0][1]}],
+                    "reason": "identity is present in a materialized source-candidate lane",
+                }
+                validation = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": source_lane_hits[0][1]["validation"]["state"],
+                    "evidence": [{"collection": (
+                        "source_candidates" if lane_hits["source_candidates"]
+                        else "nested_source_candidates"
+                    ), **source_lane_hits[0][1]}],
+                    "reason": "validation state is from that same source-candidate record",
+                }
+            elif declared_state in {"unvalidated_deferred", "deferred"}:
+                materialization = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": "deferred", "evidence": [manifest_item],
+                    "reason": "manifest marks this source-candidate row deferred",
+                }
+                validation = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": "not_reached", "evidence": [],
+                    "reason": "source-manifest materialization did not reach validation",
+                }
+            else:
+                materialization = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": "not_established", "evidence": [manifest_item],
+                    "reason": "manifest has no recognized materialization state",
+                }
+                validation = {
+                    "identity": identity, "rank": ordering["rank"],
+                    "disposition": "unknown", "evidence": [],
+                    "reason": "no same-lane validation state was recorded",
+                }
+        else:
+            ordering = {
+                "identity": identity, "rank": None, "disposition": "not_reached",
+                "evidence": [], "reason": "no source-manifest row was returned",
+            }
+            materialization = {
+                "identity": identity, "rank": None, "disposition": "unknown",
+                "evidence": [], "reason": "source-manifest rank/materialization unavailable",
+            }
+            validation = {
+                "identity": identity, "rank": None, "disposition": "unknown",
+                "evidence": [], "reason": "no source-manifest validation state available",
+            }
+
+        requested_value, hash_separator, _ = identity.partition("|")
+        requested_path, separator, requested_symbol = requested_value.rpartition("::")
+        if not separator:
+            requested_path, requested_symbol = "", requested_value
+        requested_path = workspace_relative(requested_path)
+        requested_symbol = requested_symbol.rsplit(".", 1)[-1]
+        symbol_pattern = re.compile(r"\b" + re.escape(requested_symbol) + r"\b")
+        path_pattern = None
+        if requested_path:
+            path_prefix = "" if requested_path.startswith("/") else rf"(?:{re.escape(workspace_path)}/|\./)?"
+            path_pattern = re.compile(
+                rf"(?<![\w./-]){path_prefix}{re.escape(requested_path)}(?![\w./-])"
+            )
+        card_matches = [
+            (int(match.group(1)), line)
+            for line in compact_lines
+            if (match := re.match(r"^\s*(\d+)\.\s+", line))
+            and requested_symbol
+            and symbol_pattern.search(line)
+            and (path_pattern is None or path_pattern.search(line))
+        ]
+        identity_lane_hits = [
+            (lane, hits[0][1])
+            for lane, hits in lane_hits.items()
+            if lane != "source_candidate_manifest" and hits
+        ]
+        if card_matches:
+            rank, _card_line = card_matches[0]
+            lane_names = [lane for lane, _item in identity_lane_hits]
+            contributing_lane = lane_names[0] if len(lane_names) == 1 else (
+                "multiple_lanes" if lane_names else "not_recorded"
+            )
+            final_item = identity_lane_hits[0][1] if identity_lane_hits else {}
+            selection = {
+                "identity": identity, "rank": rank, "disposition": "selected",
+                "contributing_lane": contributing_lane,
+                "candidate_id": final_item.get("candidate_id"),
+                "evidence": [final_item] if final_item else [
+                    {"projection_field": "human_readable_projection"}
+                ],
+                "reason": (
+                    "rank is read from the already-produced compact candidate card; "
+                    "lane is reported only when recorded"
+                ),
+            }
+        else:
+            selection = {
+                "identity": identity, "rank": None, "disposition": "not_selected",
+                "contributing_lane": None, "evidence": [],
+                "reason": (
+                    "identity is absent from numbered entries in the already-produced "
+                    "compact candidate card"
+                ),
+            }
+
+        compact_has_identity = bool(
+            requested_symbol
+            and (not hash_separator or manifest_hits or any(present_lanes.values()))
+            and any(
+                symbol_pattern.search(line) and (path_pattern is None or path_pattern.search(line))
+                for line in compact_text.splitlines()
+            )
+        )
+        compaction = {
+            "identity": identity, "rank": selection.get("rank"),
+            "disposition": "present" if compact_has_identity else "omitted",
+            "evidence": [{"projection_field": "human_readable_projection"}] if compact_has_identity else [],
+            "reason": "identity appears in compact projection" if compact_has_identity else "identity does not appear in compact projection",
+        }
+
+        lane_trace: Dict[str, Any] = {}
+        for lane, rows in lane_hits.items():
+            if rows:
+                lane_trace[lane] = {
+                    "disposition": "present",
+                    "rank": rows[0][0],
+                    "candidate": rows[0][1],
+                }
+            else:
+                lane_trace[lane] = {
+                    "disposition": "not_present",
+                    "rank": None,
+                    "candidate": None,
+                }
+        trace["identities"][identity] = {
+            "discovery": discovery,
+            "manifest_ordering": ordering,
+            "materialization": materialization,
+            "validation": validation,
+            "selection": selection,
+            "compaction": compaction,
+            "collection_lanes": lane_trace,
+        }
+    return trace
+
 def _cmd_consult(args: argparse.Namespace) -> None:
     """
     Canonical consumer-facing PECS query command.
@@ -417,12 +787,19 @@ def _cmd_consult(args: argparse.Namespace) -> None:
         logger.error(f"Workspace does not exist: {workspace_root}")
         sys.exit(1)
 
+    response_view = str(getattr(args, "response_view", "") or "")
+    if response_view and getattr(args, "output", ""):
+        logger.error("--response-view cannot be combined with --output")
+        sys.exit(2)
+
     query = args.query or "runtime locality"
     query_source = args.source or "consumer"
     profile = args.profile or "medium"
+    request_id = _new_stable_id()
 
     try:
         from integrations.pecs_lite_runtime_adapter import PECSLiteRuntimeAdapter
+        from integrations.consumer_integration_core import run_external_consultations
     except ImportError:
         try:
             from pecs_pro.integrations.pecs_lite_runtime_adapter import PECSLiteRuntimeAdapter
@@ -430,23 +807,83 @@ def _cmd_consult(args: argparse.Namespace) -> None:
             logger.error("PECS-LITE runtime adapter not available")
             sys.exit(1)
 
-    projection = PECSLiteRuntimeAdapter.build_projection_safe(
-        str(workspace_root),
-        query=query,
-        model_name=args.model_name or "",
-        model_source=args.model_source or "",
-        context_window=args.context_window,
-        model_size=args.model_size or "medium",
-        provider=args.provider or "",
-        profile_class=profile,
-        local_vs_frontier=args.local_vs_frontier or "unknown",
-        reasoning_capability_class=args.reasoning_capability_class or "unknown",
-        query_source=query_source,
-    )
+    no_write = bool(getattr(args, "no_write", False))
+    # STRICT_NO_WRITE must cover the whole CLI consultation, including the
+    # downstream telemetry emitted by run_external_consultations().
+    try:
+        with (strict_no_write() if no_write else nullcontext()):
+            projection = run_external_consultations(
+                PECSLiteRuntimeAdapter.build_projection_safe,
+                query=query,
+                workspace_root=str(workspace_root),
+                model_name=args.model_name or "",
+                model_source=args.model_source or "",
+                context_window=args.context_window,
+                model_size=args.model_size or "medium",
+                provider=args.provider or "",
+                profile_class=profile,
+                local_vs_frontier=args.local_vs_frontier or "unknown",
+                reasoning_capability_class=args.reasoning_capability_class or "unknown",
+                query_source=query_source,
+                request_id=request_id,
+                no_write=no_write,
+            )
+    except Exception:
+        from integrations.consumer_output import failure_consult_result
+        projection = failure_consult_result()
 
-    output = json.dumps(projection, indent=2, sort_keys=True)
-    if args.output:
-        Path(args.output).write_text(output, encoding="utf-8")
+    trace_source_ids = list(getattr(args, "trace_source_ids", []) or [])
+    if trace_source_ids and isinstance(projection, dict):
+        projection = dict(projection)
+        projection["source_identity_diagnostic"] = _source_identity_diagnostic(
+            workspace_root,
+            projection,
+            trace_source_ids,
+        )
+
+    full_response = bool(getattr(args, "full_response", False) or args.output)
+    if full_response:
+        output = json.dumps(projection, indent=2, sort_keys=True)
+    elif response_view == "locality_card.v3":
+        from integrations.consumer_output_v3 import (
+            compact_locality_card_v3_for_mcp,
+            locality_card_v3_text,
+        )
+        try:
+            with (strict_no_write() if no_write else nullcontext()):
+                card = compact_locality_card_v3_for_mcp(
+                    projection,
+                    projection_id=str(projection.get("projection_id") or ""),
+                    workspace_root=str(workspace_root),
+                )
+                output = locality_card_v3_text(card)
+        except Exception:
+            output = "PECS LOCALITY v3 unavailable: safe projection rendering failed."
+    else:
+        from integrations.consumer_output import compact_consult_result, failure_consult_result
+        try:
+            # Compact card assembly may perform additional read-only evidence
+            # lookups (including artifact-load diagnostics). Keep strict
+            # no-write active through this final projection stage too.
+            with (strict_no_write() if no_write else nullcontext()):
+                output = json.dumps(
+                    compact_consult_result(
+                        projection,
+                        workspace_root=str(workspace_root),
+                    ),
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                )
+        except Exception:
+            output = json.dumps(failure_consult_result(), ensure_ascii=True, separators=(",", ":"))
+    if getattr(args, "no_write", False):
+        if args.output:
+            logger.warning(
+                "--no-write takes precedence over --output; writing to stdout instead"
+            )
+        print(output)
+    elif args.output:
+        _write_cli_output(Path(args.output), output)
     else:
         print(output)
 
@@ -470,6 +907,43 @@ def _run_workspace_bridge(workspace_root: Path, command: str) -> None:
         logger.debug("Bridge validate completed")
     else:
         raise ValueError(f"Unknown bridge command: {command}")
+
+
+def _run_producer_topology_refresh(workspace_root: Path) -> Dict[str, Any]:
+    """Rebuild bounded producer topology through a generation-bound transaction.
+
+    The daemon's maintenance authority owns the complete publication:
+    acquire generation G, produce locality/topology, publish the currentness
+    marker bound to G, verify the marker against G, then release G.  Only after
+    that transaction is conclusively verified is the persistent daemon restarted,
+    so no replacement producer can acquire a new generation mid-flight.  A
+    failed transaction is never converted into success by a replacement daemon.
+    """
+    from run_pecs_pro import PECSProRuntime
+    from runtime.daemon.workspace_continuity_daemon import WorkspaceContinuityDaemon
+
+    from pecs_pro.daemon_authority import discover_workspace_daemons
+
+    daemon_was_running = bool(discover_workspace_daemons(workspace_root))
+
+    if daemon_was_running:
+        _stop_workspace_daemon(workspace_root)
+
+    components = PECSProRuntime(workspace_root=workspace_root).initialize()
+    daemon = WorkspaceContinuityDaemon(
+        workspace_root=workspace_root,
+        runtime_session=components["runtime_session"],
+        compact_builder=components["compact_builder"],
+    )
+    marker = daemon.run_maintenance_publication()
+    # The transient producer's health payload must never be mistaken for
+    # readiness of a subsequently launched service.
+    (workspace_root / ".pecs" / "daemon_health.json").unlink(missing_ok=True)
+    # Only after the maintenance transaction is conclusively verified may the
+    # persistent daemon acquire a new authority generation.
+    if daemon_was_running:
+        _start_workspace_daemon(workspace_root)
+    return marker
 
 
 def _is_process_running(pid: int) -> bool:
@@ -499,6 +973,36 @@ def _read_pid_file(pid_file: Path) -> Optional[int]:
 
 
 def _start_workspace_daemon(workspace_root: Path) -> None:
+    from pecs_pro.daemon_authority import (
+        WorkspaceAuthority,
+        authority_lock_is_held,
+        discover_workspace_daemons,
+    )
+
+    existing_daemons = discover_workspace_daemons(workspace_root)
+    if existing_daemons:
+        logger.info(
+            "Verified PECS daemon already owns %s (PID(s) %s)",
+            workspace_root,
+            ", ".join(str(item.pid) for item in existing_daemons),
+        )
+        return
+
+    authority = WorkspaceAuthority.active_record(workspace_root)
+    if (
+        authority.get("kind") == "daemon"
+        and authority.get("workspace_root") == str(workspace_root.resolve())
+        and isinstance(authority.get("pid"), int)
+        and authority_lock_is_held(workspace_root)
+    ):
+        pid_file = workspace_root / ".pecs" / "daemon.pid"
+        atomic_write_text(pid_file, str(authority["pid"]))
+        logger.info(
+            "Verified live PECS daemon authority for %s (PID %s); restored legacy PID file",
+            workspace_root,
+            authority["pid"],
+        )
+        return
     shell_daemon = workspace_root / ".pecs" / "run_pecs_daemon.sh"
     cmd_daemon = workspace_root / ".pecs" / "run_pecs_daemon.cmd"
     ps1_daemon = workspace_root / ".pecs" / "run_pecs_daemon.ps1"
@@ -567,6 +1071,91 @@ def _start_workspace_daemon(workspace_root: Path) -> None:
     logger.warning(
         "Daemon launch requested, but PID file was not written within startup window. "
         "Check .pecs/daemon.pid and workspace logs if startup failed."
+    )
+
+
+def _stop_workspace_daemon_for_asset_refresh(workspace_root: Path) -> None:
+    """Stop this workspace's daemon before replacing assets or runtime bindings."""
+    from pecs_pro.daemon_authority import (
+        WorkspaceAuthority,
+        discover_workspace_daemons,
+    )
+
+    pid_file = workspace_root / ".pecs" / "daemon.pid"
+    pid_before = _read_pid_file(pid_file)
+    authority_before = WorkspaceAuthority.active_record(workspace_root)
+    authority_pid = (
+        authority_before.get("pid")
+        if isinstance(authority_before, dict)
+        and isinstance(authority_before.get("pid"), int)
+        else None
+    )
+    _stop_workspace_daemon(workspace_root)
+    live_unverified = sorted({
+        pid for pid in (pid_before, authority_pid)
+        if isinstance(pid, int) and _is_process_running(pid)
+    })
+    if live_unverified:
+        raise RuntimeError(
+            "Workspace bootstrap aborted before asset changes: daemon process "
+            "identity could not be safely verified as stopped for PID(s) "
+            + ", ".join(str(pid) for pid in live_unverified)
+        )
+    remaining = discover_workspace_daemons(workspace_root)
+    if remaining:
+        raise RuntimeError(
+            "Workspace bootstrap aborted: confirmed PECS daemon(s) remain: "
+            + ", ".join(str(item.pid) for item in remaining)
+        )
+    (workspace_root / ".pecs" / "daemon_health.json").unlink(missing_ok=True)
+
+
+def _wait_for_workspace_daemon_health(
+    workspace_root: Path,
+    repo_root: Path,
+    launched_after: float,
+    timeout_seconds: int = 180,
+) -> Dict[str, str]:
+    """Require fresh readiness from a daemon running this exact producer build."""
+    from pecs_pro.artifact_provenance import producer_identity
+
+    expected_identity = producer_identity(repo_root)
+    health_path = workspace_root / ".pecs" / "daemon_health.json"
+    deadline = time.time() + timeout_seconds
+    missing_identity = False
+    while time.time() < deadline:
+        pid = _read_pid_file(workspace_root / ".pecs" / "daemon.pid")
+        if pid is not None and not _is_process_running(pid):
+            raise RuntimeError(f"Workspace daemon PID {pid} exited before readiness")
+        health = _load_health_state(workspace_root)
+        fresh_health = (
+            health_path.exists()
+            and health_path.stat().st_mtime >= launched_after
+        )
+        if pid is not None and _is_process_running(pid) and fresh_health:
+            actual_identity = health.get("producer_build_identity")
+            if isinstance(actual_identity, dict):
+                if actual_identity != expected_identity:
+                    raise RuntimeError(
+                        "Workspace daemon build identity does not match the "
+                        "installed PECS producer"
+                    )
+                if (
+                    health.get("status") == "healthy"
+                    and health.get("continuity_ready") is True
+                    and health.get("authority_current") is True
+                    and health.get("producer_currentness", {}).get("current") is True
+                ):
+                    return dict(actual_identity)
+            else:
+                missing_identity = True
+        time.sleep(1)
+    detail = (
+        "daemon health did not report a producer build identity"
+        if missing_identity else "daemon did not reach healthy state"
+    )
+    raise RuntimeError(
+        f"Workspace daemon did not verify within {timeout_seconds} seconds: {detail}"
     )
 
 
@@ -741,6 +1330,11 @@ def _cmd_bootstrap_workspace(args: argparse.Namespace) -> None:
         if args.repo_root
         else Path(__file__).resolve().parent
     )
+    mcp_service_root = (
+        Path(args.mcp_service_root).resolve()
+        if getattr(args, "mcp_service_root", "")
+        else None
+    )
 
     if not workspace_root.exists():
         logger.error(f"Workspace does not exist: {workspace_root}")
@@ -756,6 +1350,10 @@ def _cmd_bootstrap_workspace(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     try:
+        # The installer may be rerun against an existing workspace. Stop the
+        # old process before replacing launchers or runtime bindings; the old
+        # daemon must not keep writing after its implementation is superseded.
+        _stop_workspace_daemon_for_asset_refresh(workspace_root)
         manager = WorkspaceAssetsManager(repo_root, workspace_root)
         preserve_existing = bool(getattr(args, 'preserve', False) or _workspace_has_existing_assets(workspace_root))
         _append_lifecycle_record(
@@ -776,9 +1374,32 @@ def _cmd_bootstrap_workspace(args: argparse.Namespace) -> None:
                 logger.error(f"  - {error}")
             sys.exit(1)
 
+        retirement = retire_obsolete_workspace_assets(workspace_root)
+        _append_lifecycle_record(
+            workspace_root,
+            "bootstrap_workspace_retired_obsolete_assets",
+            {
+                "removed_paths": retirement["removed"],
+                "errors": retirement["errors"],
+                "workspace_root": str(workspace_root),
+            },
+        )
+        if retirement["errors"]:
+            raise RuntimeError("Could not safely retire deprecated PECS assets: "
+                               + "; ".join(retirement["errors"]))
+
         logger.info("Applying PECS workspace integration configuration")
-        install_workspace(workspace_root, repo_root, preserve_existing=True)
+        install_workspace(
+            workspace_root,
+            repo_root,
+            preserve_existing=True,
+            mcp_service_root=mcp_service_root,
+        )
+        daemon_launch_started = time.time()
         _start_workspace_daemon(workspace_root)
+        daemon_build_identity = _wait_for_workspace_daemon_health(
+            workspace_root, repo_root, daemon_launch_started
+        )
         _run_workspace_bridge(workspace_root, "refresh")
 
         verification = manager.verify_installation()
@@ -796,6 +1417,7 @@ def _cmd_bootstrap_workspace(args: argparse.Namespace) -> None:
                 "status": result.get("status"),
                 "installed_assets": len(result.get("installed_assets", [])),
                 "workspace_root": str(workspace_root),
+                "daemon_build_identity": daemon_build_identity,
             },
         )
         logger.info("Workspace bootstrap completed successfully")
@@ -841,6 +1463,7 @@ def _cmd_interactive_setup(args: argparse.Namespace) -> None:
         workspace_root=str(workspace_root),
         repo_root=str(repo_root),
         preserve=getattr(args, 'preserve', False),
+        mcp_service_root=getattr(args, "mcp_service_root", ""),
     )
     _cmd_bootstrap_workspace(inner_args)
 
@@ -940,7 +1563,15 @@ def _cmd_upgrade_workspace(args: argparse.Namespace) -> None:
     )
 
     try:
-        pipeline = UpgradeWorkspacePipeline(workspace_root, repo_root)
+        pipeline = UpgradeWorkspacePipeline(
+            workspace_root,
+            repo_root,
+            mcp_service_root=(
+                Path(args.mcp_service_root).resolve()
+                if getattr(args, "mcp_service_root", "")
+                else None
+            ),
+        )
         report = pipeline.run()
 
         if report.warnings:
@@ -1157,6 +1788,21 @@ def _cmd_status(args: argparse.Namespace) -> None:
         else:
             logger.info("Cycle validation: missing")
 
+        from pecs_pro.daemon_authority import authoritative_daemon_status
+        authority_status = authoritative_daemon_status(workspace_root, health_state)
+        if authority_status["authority_present"]:
+            if authority_status["running"]:
+                pid = authority_status["pid"]
+                legacy_pid = _read_pid_file(daemon_pid_file) if daemon_pid_file.exists() else None
+                logger.info("Daemon: RUNNING (PID %s; workspace authority)", pid)
+                if legacy_pid != pid:
+                    logger.info("Legacy daemon.pid is subordinate and stale (%s).", legacy_pid)
+                logger.info("Daemon health: %s", health_state.get("status", "unknown"))
+                logger.info(_format_health_summary(health_state))
+            else:
+                logger.info("Daemon: NOT RUNNING (authority invalid: %s)", authority_status["reason"])
+            return
+
         if not daemon_pid_file.exists():
             logger.info("Daemon: NOT RUNNING (no PID file)")
             if health_state:
@@ -1256,6 +1902,44 @@ def _cmd_refresh_workspace(args: argparse.Namespace) -> None:
             {"workspace_root": str(workspace_root), "error": str(e)},
         )
         logger.error(f"Continuity refresh failed: {e}")
+        sys.exit(1)
+
+def _cmd_refresh_topology_workspace(args: argparse.Namespace) -> None:
+    """Rebuild bounded topology before deriving continuity state."""
+    workspace_root = Path(args.workspace_root).resolve()
+
+    if not workspace_root.exists():
+        logger.error(f"Workspace does not exist: {workspace_root}")
+        sys.exit(1)
+
+    try:
+        _append_lifecycle_record(
+            workspace_root,
+            "refresh_topology_workspace_started",
+            {"workspace_root": str(workspace_root)},
+        )
+        # The producer's maintenance authority owns locality/topology production
+        # and the currentness commit together.  Do not publish a second,
+        # authority-less marker here; that is not a valid publication.
+        marker = _run_producer_topology_refresh(workspace_root)
+        committed_authority = marker.get("authority", {}) if isinstance(marker, dict) else {}
+        _append_lifecycle_record(
+            workspace_root,
+            "refresh_topology_workspace_completed",
+            {
+                "workspace_root": str(workspace_root),
+                "generation": committed_authority.get("generation"),
+                "lease_id": committed_authority.get("lease_id"),
+            },
+        )
+        logger.info(f"Topology refresh completed: {workspace_root}")
+    except Exception as exc:
+        _append_lifecycle_record(
+            workspace_root,
+            "refresh_topology_workspace_failed",
+            {"workspace_root": str(workspace_root), "error": str(exc)},
+        )
+        logger.error(f"Topology refresh failed: {exc}")
         sys.exit(1)
 
 
@@ -1372,11 +2056,25 @@ def _cmd_workspace_ready(args: argparse.Namespace) -> None:
 
 
 def _cmd_validate_workspace(args: argparse.Namespace) -> None:
-    """Convert a PECS_ID module anchor back to a workspace-relative path."""
-    body = pecs_id
-    if body.startswith("PECS_ID:"):
-        body = body[len("PECS_ID:") :]
-    return workspace_root / (body.replace(".", "/") + ".py")
+    """Run canonical read-only validation for a target workspace."""
+    workspace_root = Path(args.workspace_root).resolve()
+    if not workspace_root.exists():
+        logger.error("Workspace does not exist: %s", workspace_root)
+        sys.exit(1)
+
+    from validation.canonical_workspace_validator import (
+        run_canonical_workspace_validation,
+    )
+
+    repo_root = (
+        Path(args.repo_root).resolve()
+        if args.repo_root
+        else Path(__file__).resolve().parent
+    )
+    report = run_canonical_workspace_validation(workspace_root, repo_root)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if not report.get("valid", False):
+        sys.exit(1)
 
 
 def _load_json_or_default(path: Path, default=None):
@@ -1543,7 +2241,7 @@ def _cmd_query_pipeline(args: argparse.Namespace) -> None:
         payload = json.dumps(response, indent=2, sort_keys=True)
         if args.output:
             output_path = Path(args.output)
-            output_path.write_text(payload, encoding="utf-8")
+            _write_cli_output(output_path, payload)
             logger.debug(f"Query pipeline result written to {output_path}")
         else:
             print(payload)
@@ -1574,6 +2272,14 @@ def _cmd_query_pipeline(args: argparse.Namespace) -> None:
 
 
 def _stop_workspace_daemon(workspace_root: Path) -> None:
+    from pecs_pro.daemon_authority import terminate_workspace_daemons
+
+    legacy_or_current = terminate_workspace_daemons(workspace_root)
+    if legacy_or_current:
+        logger.info(
+            "Stopped verified PECS daemon PID(s) %s",
+            ", ".join(str(item.pid) for item in legacy_or_current),
+        )
     pid_file = workspace_root / ".pecs" / "daemon.pid"
     if not pid_file.exists():
         logger.info("No daemon PID file found; nothing to stop.")
@@ -1586,11 +2292,10 @@ def _stop_workspace_daemon(workspace_root: Path) -> None:
         return
 
     if _is_process_running(pid):
-        logger.info(f"Stopping daemon PID {pid}")
-        try:
-            subprocess.run(["kill", str(pid)], check=True)
-        except Exception as exc:
-            logger.warning(f"Failed to stop daemon PID {pid}: {exc}")
+        logger.warning(
+            "PID file references a live process that was not positively identified "
+            "as this workspace's PECS daemon; leaving it untouched."
+        )
     pid_file.unlink(missing_ok=True)
     logger.info("Daemon stopped.")
 
@@ -1805,19 +2510,20 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
             bool(cycle_validation),
         )
 
-        logger.info("\nCanonical Validation:")
-        try:
-            from validation.canonical_workspace_validator import (
-                run_canonical_workspace_validation,
-            )
+        if not getattr(args, "skip_canonical_validation", False):
+            logger.info("\nCanonical Validation:")
+            try:
+                from validation.canonical_workspace_validator import (
+                    run_canonical_workspace_validation,
+                )
 
-            canonical = run_canonical_workspace_validation(workspace_root, repo_root)
-            logger.info(
-                "  Canonical validation: %s",
-                "PASSED" if canonical.get("valid", False) else "FAILED",
-            )
-        except Exception as exc:
-            logger.info("  Canonical validation unavailable: %s", exc)
+                canonical = run_canonical_workspace_validation(workspace_root, repo_root)
+                logger.info(
+                    "  Canonical validation: %s",
+                    "PASSED" if canonical.get("valid", False) else "FAILED",
+                )
+            except Exception as exc:
+                logger.info("  Canonical validation unavailable: %s", exc)
 
         logger.info("\n" + "=" * 60)
 
@@ -1857,6 +2563,24 @@ def _cmd_daemon_status_sub(args: argparse.Namespace) -> None:
     workspace_root = Path(args.workspace_root).resolve()
     daemon_pid_file = workspace_root / ".pecs" / "daemon.pid"
     health_state = _load_health_state(workspace_root)
+
+    try:
+        from pecs_pro.daemon_authority import authoritative_daemon_status
+        authority_status = authoritative_daemon_status(workspace_root, health_state)
+        if authority_status["authority_present"]:
+            if authority_status["running"]:
+                pid = authority_status["pid"]
+                print(f"Daemon: RUNNING (PID {pid})")
+                if health_state:
+                    print(f"Health: {health_state.get('status', 'unknown')}")
+                    print(f"Topology ready: {health_state.get('topology_ready', False)}")
+                    print(f"Retrieval ready: {health_state.get('retrieval_ready', False)}")
+                    print(f"Continuity ready: {health_state.get('continuity_ready', False)}")
+                return
+            print("Daemon: STOPPED (authority invalid)")
+            return
+    except Exception:
+        pass
 
     if not daemon_pid_file.exists():
         print("Daemon: STOPPED (no PID file)")
@@ -2235,88 +2959,10 @@ def _cmd_explain_query(args: argparse.Namespace) -> None:
         logger.error(f"Workspace does not exist: {workspace_root}")
         sys.exit(1)
 
+    from pecs_query.explain import explain_query
     query = args.query
-    from pecs_query.query_parser import QueryParser
-
-    parse_result = QueryParser.parse(query)
-    query_terms = parse_result.terms
-
-    pecs_dir = workspace_root / ".pecs"
-    locality = _load_json(pecs_dir / "locality_index.json", {})
-    topology = _load_json(pecs_dir / "topology_compact.json", {})
-
-    explanation = {
-        "query": query,
-        "parsed_terms": query_terms,
-        "sections": dict(parse_result.sections),
-        "semantic_hints": dict(parse_result.semantic_hints),
-        "semantic_matches": {},
-        "locality_matches": [],
-        "locality_match_count": 0,
-        "topology_matches": [],
-        "topology_match_count": 0,
-        "graph_seed_nodes": [],
-        "excluded_targets": [],
-        "confidence": 0.0,
-    }
-
-    # Find matches in locality payload
-    if isinstance(locality, dict):
-        for pecs_id, meta in sorted(locality.items()):
-            if not isinstance(meta, dict):
-                continue
-            text = (pecs_id + " " + str(meta)).lower()
-            matching = [t for t in query_terms if t in text]
-            if matching:
-                explanation["locality_matches"].append({
-                    "id": pecs_id,
-                    "matched_terms": matching,
-                    "file": meta.get("file", ""),
-                    "zone": meta.get("runtime_zone", ""),
-                })
-
-    # Find matches in topology edges
-    if isinstance(topology, dict):
-        for edge in topology.get("edges", []):
-            if not isinstance(edge, dict):
-                continue
-            text = (str(edge.get("from", "")) + " " + str(edge.get("to", ""))).lower()
-            matching = [t for t in query_terms if t in text]
-            if matching:
-                explanation["topology_matches"].append({
-                    "from": edge.get("from", ""),
-                    "to": edge.get("to", ""),
-                    "type": edge.get("type", ""),
-                    "matched_terms": matching,
-                })
-
-    # Excluded analysis
-    explanation["locality_match_count"] = len(explanation["locality_matches"])
-    explanation["topology_match_count"] = len(explanation["topology_matches"])
-    visited_ids = set(m["id"] for m in explanation["locality_matches"])
-    if isinstance(locality, dict):
-        for pecs_id, meta in locality.items():
-            if not isinstance(meta, dict):
-                continue
-            if pecs_id not in visited_ids:
-                text = pecs_id.lower()
-                partial = [t for t in query_terms if any(
-                    c in text for c in t[:3]
-                )]
-                if partial:
-                    explanation["excluded_targets"].append({
-                        "id": pecs_id,
-                        "reason": "term match too weak",
-                        "partial_terms": partial,
-                    })
-
-    matches = explanation["locality_match_count"]
-    topo = explanation["topology_match_count"]
-    explanation["confidence"] = min(
-        1.0,
-        matches / max(1, len(query_terms)) * 0.5
-        + topo / max(1, len(query_terms)) * 0.3
-    )
+    explanation = explain_query(workspace_root, query)
+    query_terms = explanation["parsed_terms"]
 
     if args.json:
         explanation["timestamp"] = datetime.datetime.utcnow().isoformat() + "Z"
@@ -2490,6 +3136,11 @@ def main() -> None:
         help="PECS repository root",
     )
     bootstrap_parser.add_argument(
+        "--mcp-service-root",
+        default="",
+        help="Workspace root used by the registered MCP service (defaults to target workspace)",
+    )
+    bootstrap_parser.add_argument(
         "--upgrade",
         dest="preserve",
         action="store_true",
@@ -2512,6 +3163,11 @@ def main() -> None:
         "--repo-root",
         default="",
         help="PECS repository root",
+    )
+    setup_parser.add_argument(
+        "--mcp-service-root",
+        default="",
+        help="Workspace root used by the registered MCP service (defaults to target workspace)",
     )
     setup_parser.add_argument(
         "--upgrade",
@@ -2541,6 +3197,11 @@ def main() -> None:
         "--repo-root",
         default="",
         help="PECS repository root",
+    )
+    interactive_parser.add_argument(
+        "--mcp-service-root",
+        default="",
+        help="Workspace root used by the registered MCP service (defaults to target workspace)",
     )
     interactive_parser.add_argument(
         "--upgrade",
@@ -2880,6 +3541,11 @@ def main() -> None:
         default="",
         help="PECS repository root",
     )
+    upgrade_parser.add_argument(
+        "--mcp-service-root",
+        default="",
+        help="Workspace root used by the registered MCP service (defaults to target workspace)",
+    )
     upgrade_parser.set_defaults(func=_cmd_upgrade_workspace)
 
     refresh_managed_parser = subparsers.add_parser(
@@ -2942,7 +3608,7 @@ def main() -> None:
         default="",
         help="PECS repository root",
     )
-    rebuild_topology_parser.set_defaults(func=_cmd_refresh_workspace)
+    rebuild_topology_parser.set_defaults(func=_cmd_refresh_topology_workspace)
 
     safe_migration_parser = subparsers.add_parser(
         "safe-migration",
@@ -2979,7 +3645,7 @@ def main() -> None:
         default="",
         help="PECS repository root",
     )
-    refresh_parser.set_defaults(func=_cmd_refresh_workspace)
+    refresh_parser.set_defaults(func=_cmd_refresh_topology_workspace)
 
     hydrate_parser = subparsers.add_parser(
         "hydrate-workspace",
@@ -3044,6 +3710,16 @@ def main() -> None:
     )
     validate_parser.set_defaults(func=_cmd_validate_workspace)
 
+    history_parser = subparsers.add_parser(
+        "history-audit", help="Inspect sourced conversation evidence independently of code validation")
+    history_parser.add_argument("workspace_root")
+    history_parser.add_argument("--query", default="")
+    history_parser.add_argument("--thread-id", action="append", default=[])
+    history_parser.add_argument("--limit", type=int, default=25)
+    history_parser.add_argument("--offset", type=int, default=0)
+    history_parser.add_argument("--full-text", action="store_true")
+    history_parser.set_defaults(func=_cmd_history_audit)
+
     consult_parser = subparsers.add_parser(
         "consult",
         help="Query PECS for engineering context. Canonical consumer-facing command.",
@@ -3070,6 +3746,30 @@ def main() -> None:
     consult_parser.add_argument(
         "--output", default="",
         help="Write JSON result to this file instead of stdout",
+    )
+    response_view_group = consult_parser.add_mutually_exclusive_group()
+    response_view_group.add_argument(
+        "--full-response", action="store_true",
+        help="Return the complete machine-readable projection (explicit opt-in)",
+    )
+    response_view_group.add_argument(
+        "--response-view",
+        choices=["locality_card.v3"],
+        default="",
+        help="Select the compact, user-readable locality_card.v3 projection",
+    )
+    consult_parser.add_argument(
+        "--no-write", action="store_true",
+        help=(
+            "STRICT_NO_WRITE: run the consultation without persisting a forensic "
+            "record, telemetry or temporary files"
+        ),
+    )
+    consult_parser.add_argument(
+        "--trace-source-ids",
+        action="append",
+        default=[],
+        help="Opt-in exact source identity stage trace (repeatable)",
     )
     consult_parser.set_defaults(func=_cmd_consult)
 

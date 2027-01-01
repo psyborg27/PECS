@@ -53,6 +53,7 @@ class WorkspaceGraphValidator:
         EdgeType.DIALOG_LAUNCH,
         EdgeType.SIGNAL_SLOT,
         EdgeType.SUBPROCESS_LAUNCH,
+        EdgeType.OWNERSHIP,
     }
 
     def __init__(self) -> None:

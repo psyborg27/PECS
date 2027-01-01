@@ -5,12 +5,14 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from execution_graph.graph.workspace_graph import Graph, NodeType
+from execution_graph.graph.workspace_graph import Graph, Node, NodeType
 from evidence_correlation.engines.evidence_extractor import EvidenceExtractor
 from evidence_correlation.models import (
     CorrelationResult,
     EvidenceBreakdown,
     EvidenceCluster,
+    EvidenceContribution,
+    EvidenceMatch,
 )
 from workspace_registry.models import WorkspaceRegistry
 
@@ -33,6 +35,14 @@ _EVIDENCE_WEIGHTS: Dict[str, float] = {
     "graph_topology": 0.4,
     "continuity_artifact": 0.5,
 }
+
+_IDENTITY_EVIDENCE_SOURCES = (
+    "package_name",
+    "folder_hierarchy",
+    "module_file_name",
+    "class_name",
+    "function_method_name",
+)
 
 # Minimum cumulative score for a cluster to be returned.
 _MIN_CLUSTER_SCORE = 0.01
@@ -66,10 +76,14 @@ class EvidenceCorrelator:
             locality_payload=locality_payload,
         )
         self._evidence: Optional[Dict[str, Dict[str, Set[str]]]] = None
+        self._producer_index: Optional[
+            Dict[Tuple[str, str, str], List[Node]]
+        ] = None
 
     def build_index(self) -> None:
         """Build or rebuild the deterministic evidence index."""
         self._evidence = self.extractor.extract()
+        self._producer_index = self._build_producer_index()
 
     def correlate(
         self,
@@ -85,14 +99,18 @@ class EvidenceCorrelator:
         normalized_terms = [self._normalize(term) for term in query_terms]
 
         node_scores: Dict[str, EvidenceBreakdown] = {}
+        node_contributions: Dict[str, List[EvidenceContribution]] = {}
         for node_id, node_evidence in self._evidence.items():
-            breakdown = self._score_node(node_evidence, normalized_terms)
+            breakdown, contributions = self._score_node_with_provenance(
+                node_id, node_evidence, normalized_terms
+            )
             cumulative = self._weighted_sum(breakdown)
             if cumulative >= _MIN_CLUSTER_SCORE:
                 node_scores[node_id] = breakdown
+                node_contributions[node_id] = contributions
 
         # Group nodes into clusters by primary namespace/root package.
-        clusters = self._build_clusters(node_scores)
+        clusters = self._build_clusters(node_scores, node_contributions)
         clusters.sort(
             key=lambda cluster: (
                 -cluster.cumulative_correlation_score,
@@ -116,39 +134,231 @@ class EvidenceCorrelator:
         node_evidence: Dict[str, Set[str]],
         query_terms: List[str],
     ) -> EvidenceBreakdown:
+        breakdown, _ = self._score_node_with_provenance(
+            "", node_evidence, query_terms
+        )
+        return breakdown
+
+    def _score_node_with_provenance(
+        self,
+        node_id: str,
+        node_evidence: Dict[str, Set[str]],
+        query_terms: List[str],
+    ) -> tuple:
         breakdown = EvidenceBreakdown()
+        contributions: List[EvidenceContribution] = []
+        node = self.graph.nodes.get(node_id)
+        locality = self.locality_payload.get(node_id, {})
+        incident_edges = self._incident_edges(node_id)
+        source_file, class_name, method_name = self._node_locality(node_id)
 
         for source, weight in _EVIDENCE_WEIGHTS.items():
             terms = node_evidence.get(source, set())
             if not terms:
                 continue
 
-            normalized_terms = {self._normalize(term) for term in terms}
-            matches = sum(
-                1
-                for query_term in query_terms
-                if any(query_term in ev_term for ev_term in normalized_terms)
+            normalized_values = sorted(
+                (self._normalize(value), value) for value in terms
             )
+            matched_terms = []
+            evidence_matches: List[EvidenceMatch] = []
+            for query_term in query_terms:
+                matching_values = [
+                    value
+                    for normalized_value, value in normalized_values
+                    if query_term in normalized_value
+                ]
+                if matching_values:
+                    matched_terms.append(query_term)
+                    for value in matching_values:
+                        producer = self._producer_for_match(
+                            node_id, source, value
+                        )
+                        producer_file, producer_class, producer_method = (
+                            self._node_locality(producer.node_id)
+                            if producer else ("", "", "")
+                        )
+                        evidence_matches.append(EvidenceMatch(
+                            query_term=query_term,
+                            normalized_term=query_term,
+                            matched_value=value,
+                            producer_node_id=(producer.node_id if producer else ""),
+                            producer_source_file=producer_file,
+                            producer_class_name=producer_class,
+                            producer_method_name=producer_method,
+                            producer_relation_edges=(
+                                self._producer_relation_edges(
+                                    node_id, producer.node_id
+                                )
+                                if producer else []
+                            ),
+                        ))
+
+            matches = len(matched_terms)
             if matches:
-                # Normalize by number of query terms and apply weight.
+                # Keep the source-local match fraction; weighting happens once
+                # when the candidate relevance score is assembled.
+                source_score = min(1.0, matches / len(query_terms))
                 setattr(
                     breakdown,
                     source,
-                    min(1.0, matches / len(query_terms)) * weight,
+                    source_score,
                 )
+                if node_id:
+                    contributions.append(
+                        EvidenceContribution(
+                            node_id=node_id,
+                            evidence_source=source,
+                            source_file=source_file,
+                            class_name=class_name,
+                            method_name=method_name,
+                            correlation_contribution=source_score * weight,
+                            matches=evidence_matches,
+                            incident_edges=[dict(edge) for edge in incident_edges],
+                        )
+                    )
 
-        return breakdown
+        return breakdown, contributions
+
+    def _incident_edges(self, node_id: str) -> List[Dict[str, Any]]:
+        node = self.graph.nodes.get(node_id)
+        if node is None:
+            return []
+        edge_ids = sorted(node.incoming_edges | node.outgoing_edges)
+        return [
+            self.graph.edges[edge_id].to_dict()
+            for edge_id in edge_ids
+            if edge_id in self.graph.edges
+        ]
+
+    def _node_locality(self, node_id: str) -> tuple:
+        node = self.graph.nodes.get(node_id)
+        if node is None:
+            return "", "", ""
+
+        locality = self.locality_payload.get(node_id, {})
+        source_file = node.source_file or str(locality.get("file", "") or "")
+        class_name = ""
+        method_name = ""
+        if node.node_type == NodeType.CLASS:
+            class_name = node.canonical_name or ""
+        elif node.node_type == NodeType.METHOD:
+            method_name = node.canonical_name or ""
+            parent_id = node_id.rpartition(".")[0]
+            parent = self.graph.nodes.get(parent_id)
+            if parent is not None and parent.node_type == NodeType.CLASS:
+                class_name = parent.canonical_name or ""
+        elif node.node_type == NodeType.FUNCTION:
+            method_name = node.canonical_name or ""
+
+        return source_file, class_name, method_name
+
+    def _producer_for_match(
+        self,
+        scored_node_id: str,
+        evidence_source: str,
+        matched_value: str,
+    ) -> Optional[Node]:
+        scored_file, _, _ = self._node_locality(scored_node_id)
+        if not scored_file:
+            return None
+
+        if self._producer_index is None:
+            self._producer_index = self._build_producer_index()
+        candidates = self._producer_index.get((
+            evidence_source,
+            scored_file,
+            self._normalize(matched_value),
+        ), [])
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _build_producer_index(self) -> Dict[Tuple[str, str, str], List[Node]]:
+        index: Dict[Tuple[str, str, str], List[Node]] = {}
+        general_sources = {
+            source for source in _EVIDENCE_WEIGHTS
+            if source not in {"class_name", "function_method_name"}
+        }
+        runtime_types = {
+            NodeType.SIGNAL,
+            NodeType.SLOT,
+            NodeType.CALLBACK,
+            NodeType.QACTION,
+            NodeType.MENU,
+            NodeType.TOOLBAR,
+            NodeType.DIALOG,
+            NodeType.VIEWER,
+            NodeType.OVERLAY,
+        }
+        for candidate in self.graph.nodes.values():
+            candidate_file, candidate_class, candidate_method = (
+                self._node_locality(candidate.node_id)
+            )
+            if not candidate_file:
+                continue
+            body = candidate.node_id.removeprefix("PECS_ID:")
+            aliases = {body, candidate.canonical_name}
+            sources = set(general_sources)
+            if candidate.node_type == NodeType.CLASS:
+                aliases.add(candidate_class)
+                sources.add("class_name")
+            elif candidate.node_type in {NodeType.METHOD, NodeType.FUNCTION}:
+                sources.add("function_method_name")
+                if candidate_method:
+                    aliases.add(candidate_method)
+                    if candidate_class:
+                        aliases.add(candidate_class + "." + candidate_method)
+            elif candidate.node_type not in runtime_types:
+                continue
+
+            for source in sources:
+                for alias in aliases:
+                    if not alias:
+                        continue
+                    key = (source, candidate_file, self._normalize(alias))
+                    index.setdefault(key, []).append(candidate)
+
+        return index
+
+    def _producer_relation_edges(
+        self,
+        scored_node_id: str,
+        producer_node_id: str,
+    ) -> List[Dict[str, Any]]:
+        producer = self.graph.nodes.get(producer_node_id)
+        if producer is None or producer_node_id == scored_node_id:
+            return []
+        edge_ids = sorted(producer.incoming_edges | producer.outgoing_edges)
+        return [
+            self.graph.edges[edge_id].to_dict()
+            for edge_id in edge_ids
+            if edge_id in self.graph.edges
+            and {
+                self.graph.edges[edge_id].source_node_id,
+                self.graph.edges[edge_id].target_node_id,
+            } == {scored_node_id, producer_node_id}
+        ]
 
     def _weighted_sum(self, breakdown: EvidenceBreakdown) -> float:
-        total = 0.0
-        for source, weight in _EVIDENCE_WEIGHTS.items():
-            total += getattr(breakdown, source, 0.0) * weight
-        # Normalize by sum of weights so score stays in [0, 1].
-        return total / sum(_EVIDENCE_WEIGHTS.values())
+        identity_score = max(
+            (
+                getattr(breakdown, source, 0.0) * _EVIDENCE_WEIGHTS[source]
+                for source in _IDENTITY_EVIDENCE_SOURCES
+            ),
+            default=0.0,
+        )
+        distinct_sources = set(_EVIDENCE_WEIGHTS) - set(_IDENTITY_EVIDENCE_SOURCES)
+        total = identity_score + sum(
+            getattr(breakdown, source, 0.0) * _EVIDENCE_WEIGHTS[source]
+            for source in distinct_sources
+        )
+        effective_weights = max(_EVIDENCE_WEIGHTS[s] for s in _IDENTITY_EVIDENCE_SOURCES)
+        effective_weights += sum(_EVIDENCE_WEIGHTS[s] for s in distinct_sources)
+        return total / effective_weights
 
     def _build_clusters(
         self,
         node_scores: Dict[str, EvidenceBreakdown],
+        node_contributions: Optional[Dict[str, List[EvidenceContribution]]] = None,
     ) -> List[EvidenceCluster]:
         # Group by root package (first segment of PECS id).
         groups: Dict[str, List[str]] = {}
@@ -158,7 +368,9 @@ class EvidenceCorrelator:
 
         clusters: List[EvidenceCluster] = []
         for root_package, node_ids in sorted(groups.items()):
-            cluster = self._cluster_from_nodes(root_package, node_ids, node_scores)
+            cluster = self._cluster_from_nodes(
+                root_package, node_ids, node_scores, node_contributions or {}
+            )
             clusters.append(cluster)
 
         return clusters
@@ -168,6 +380,7 @@ class EvidenceCorrelator:
         root_package: str,
         node_ids: List[str],
         node_scores: Dict[str, EvidenceBreakdown],
+        node_contributions: Optional[Dict[str, List[EvidenceContribution]]] = None,
     ) -> EvidenceCluster:
         primary_namespace = root_package
         participating_files: Set[str] = set()
@@ -179,6 +392,9 @@ class EvidenceCorrelator:
         ownership_nodes: Set[str] = set()
         graph_nodes: Set[str] = set()
         aggregated = EvidenceBreakdown()
+        evidence_contributions: List[EvidenceContribution] = []
+        incident_edges_by_node: Dict[str, List[Dict[str, Any]]] = {}
+        node_contributions = node_contributions or {}
 
         for node_id in node_ids:
             node = self.graph.nodes.get(node_id)
@@ -188,6 +404,10 @@ class EvidenceCorrelator:
             graph_nodes.add(node_id)
             breakdown = node_scores[node_id]
             self._aggregate_breakdown(aggregated, breakdown)
+            evidence_contributions.extend(node_contributions.get(node_id, []))
+            node_edges = self._incident_edges(node_id)
+            if node_edges:
+                incident_edges_by_node[node_id] = node_edges
 
             if node.source_file:
                 participating_files.add(node.source_file)
@@ -240,6 +460,16 @@ class EvidenceCorrelator:
             ownership_nodes=sorted(ownership_nodes),
             graph_nodes=sorted(graph_nodes),
             evidence_breakdown=aggregated,
+            evidence_contributions=sorted(
+                evidence_contributions,
+                key=lambda item: (item.node_id, item.evidence_source),
+            ),
+            incident_edges_by_node=incident_edges_by_node,
+            node_correlation_scores={
+                node_id: round(self._weighted_sum(node_scores[node_id]), 6)
+                for node_id in sorted(graph_nodes)
+                if node_id in node_scores
+            },
             cumulative_correlation_score=cumulative,
             metadata={"node_count": len(graph_nodes)},
         )

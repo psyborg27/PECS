@@ -4,6 +4,7 @@ import argparse
 import importlib.metadata
 import json
 import logging
+import os
 import platform
 import shutil
 import subprocess
@@ -11,6 +12,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from workspace_assets_manager import validate_workspace_write_target
+from pecs_pro.secure_fs import atomic_write_text, ensure_private_dir, restrict_new_file
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +165,9 @@ def _workspace_install_root_config_path(workspace_root: Path) -> Path:
 
 
 def _global_pecs_dir() -> Path:
+    configured = os.environ.get("PECS_GLOBAL_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
     return Path.home() / GLOBAL_PECS_DIRNAME
 
 
@@ -430,7 +437,7 @@ def _windows_task(command: str, args: Optional[List[str]] = None) -> Dict[str, A
     return task
 
 
-def _merge_tasks(tasks_path: Path, repo_root: Path) -> None:
+def _merge_tasks(tasks_path: Path, repo_root: Path, workspace_root: Path) -> None:
     base = _read_json(tasks_path, {"version": "2.0.0", "tasks": [], "inputs": []})
     tasks: List[Dict[str, Any]] = (
         base.get("tasks", []) if isinstance(base.get("tasks"), list) else []
@@ -813,13 +820,15 @@ def _merge_tasks(tasks_path: Path, repo_root: Path) -> None:
     base["tasks"] = merged_tasks
     base["inputs"] = list(existing_inputs.values())
 
+    validate_workspace_write_target(workspace_root, tasks_path)
     tasks_path.parent.mkdir(parents=True, exist_ok=True)
     tasks_path.write_text(
         json.dumps(base, indent=2, ensure_ascii=True), encoding="utf-8"
     )
 
 
-def _merge_json_dict(path: Path, updates: Dict[str, Any]) -> None:
+def _merge_json_dict(path: Path, updates: Dict[str, Any], workspace_root: Path) -> None:
+    validate_workspace_write_target(workspace_root, path)
     current = _read_json(path, {})
     current.update(updates)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -831,12 +840,15 @@ MANAGED_CONFIG_END = "# PECS MANAGED CONFIG END"
 
 
 def _backup_target_file(workspace_root: Path, target: Path, suffix: str = "pecs-backup") -> Path:
+    validate_workspace_write_target(workspace_root, target)
     backup_dir = workspace_root / ".pecs" / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     backup_name = f"{target.name}.{suffix}.{timestamp}"
     backup_path = backup_dir / backup_name
+    validate_workspace_write_target(workspace_root, backup_path)
+    ensure_private_dir(backup_dir)
     shutil.copy2(target, backup_path)
+    restrict_new_file(backup_path)
     return backup_path
 
 
@@ -848,6 +860,7 @@ def _write_managed_text_asset(
     backup_suffix: str = "pecs-managed-backup",
     only_if_missing: bool = False,
 ) -> None:
+    validate_workspace_write_target(workspace_root, target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
         target.write_text(content, encoding="utf-8")
@@ -865,6 +878,7 @@ def _write_managed_text_asset(
 
 
 def _copy_canonical_asset(source: Path, target: Path, workspace_root: Path) -> None:
+    validate_workspace_write_target(workspace_root, target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if not target.exists():
         shutil.copy2(source, target)
@@ -888,6 +902,7 @@ def _replace_managed_block(existing: str, canonical: str) -> str:
 def _write_continue_config(workspace_root: Path, repo_root: Path) -> None:
     config_source = repo_root / "workspace_assets" / ".continue" / "config.yaml"
     config_target = workspace_root / ".continue" / "config.yaml"
+    validate_workspace_write_target(workspace_root, config_target)
     config_target.parent.mkdir(parents=True, exist_ok=True)
 
     if not config_source.exists():
@@ -944,11 +959,13 @@ def _write_continue_rule_inventory(workspace_root: Path, rules_dir: Path, canoni
         )
 
     inventory_path = rules_dir / "PECS_RULES_INVENTORY.md"
+    validate_workspace_write_target(workspace_root, inventory_path)
     inventory_path.write_text("\n".join(inventory_lines), encoding="utf-8")
 
 
 def _write_continue_rules(workspace_root: Path) -> None:
     rules_dir = workspace_root / ".continue" / "rules"
+    validate_workspace_write_target(workspace_root, rules_dir)
     rules_dir.mkdir(parents=True, exist_ok=True)
 
     repo_root = Path(__file__).resolve().parent
@@ -968,6 +985,7 @@ def _write_continue_rules(workspace_root: Path) -> None:
 
 def _write_copilot_instructions(workspace_root: Path, repo_root: Path) -> None:
     github_dir = workspace_root / ".github"
+    validate_workspace_write_target(workspace_root, github_dir)
     github_dir.mkdir(parents=True, exist_ok=True)
 
     source = repo_root / "workspace_assets" / ".github" / "copilot-instructions.md"
@@ -986,6 +1004,7 @@ def _write_copilot_instructions(workspace_root: Path, repo_root: Path) -> None:
 
     _backup_target_file(workspace_root, target, suffix="pecs-copilot-backup")
     append_path = github_dir / "PECS_COPILOT_APPEND.md"
+    validate_workspace_write_target(workspace_root, append_path)
     append_path.write_text(
         "# PECS Copilot Instructions Append\n\n"
         "The existing `.github/copilot-instructions.md` file was preserved. "
@@ -998,6 +1017,7 @@ def _write_copilot_instructions(workspace_root: Path, repo_root: Path) -> None:
 
 def _install_chat_tools(workspace_root: Path, repo_root: Path) -> None:
     tools_dir = workspace_root / ".pecs" / "tools"
+    validate_workspace_write_target(workspace_root, tools_dir)
     tools_dir.mkdir(parents=True, exist_ok=True)
 
     source_script = repo_root / "append_ai_chat_history.py"
@@ -1107,7 +1127,7 @@ if ($LASTEXITCODE -ne 0) {
 
     chat_history = workspace_root / ".pecs" / "ai_chat_history.json"
     if not chat_history.exists():
-        chat_history.write_text("[]\n", encoding="utf-8")
+        atomic_write_text(chat_history, "[]\n")
 
 
 def _install_bridge_runtime(workspace_root: Path, repo_root: Path) -> None:
@@ -1116,6 +1136,8 @@ def _install_bridge_runtime(workspace_root: Path, repo_root: Path) -> None:
     runtime_dir = workspace_root / ".pecs" / "runtime"
     continuity_dir = workspace_root / ".pecs" / "continuity"
 
+    for managed_dir in (bridge_dir, config_dir, runtime_dir, continuity_dir):
+        validate_workspace_write_target(workspace_root, managed_dir)
     bridge_dir.mkdir(parents=True, exist_ok=True)
     config_dir.mkdir(parents=True, exist_ok=True)
     runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -1388,6 +1410,7 @@ if (-not $python) { Write-Error "Python is not available on PATH"; exit 1 }
 
 def _install_workspace_local_launchers(workspace_root: Path, repo_root: Path) -> None:
     launcher_dir = workspace_root / ".pecs"
+    validate_workspace_write_target(workspace_root, launcher_dir)
     launcher_dir.mkdir(parents=True, exist_ok=True)
 
     common_loader = """#!/usr/bin/env bash
@@ -1889,7 +1912,7 @@ def _cleanup_stale_local_runtime_copy(workspace_root: Path) -> None:
         workspace_root / ".pecs" / "pecs_pro.dist-info",
     ]
     backup_dir = workspace_root / ".pecs" / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(backup_dir)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     for path in stale_paths:
@@ -1899,26 +1922,62 @@ def _cleanup_stale_local_runtime_copy(workspace_root: Path) -> None:
         try:
             if path.is_dir():
                 shutil.move(str(path), str(target_backup))
+                os.chmod(target_backup, 0o700)
             else:
                 shutil.copy2(str(path), str(target_backup))
+                restrict_new_file(target_backup)
                 path.unlink()
         except Exception:
             # Do not fail install because of cleanup; this is remediation only.
             continue
 
 
-def install_workspace(workspace_root: Path, repo_root: Path, preserve_existing: bool = True) -> None:
+def register_mcp_consumers(
+    workspace_root: Path,
+    service_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Best-effort, non-destructive MCP registration for applicable consumers.
+
+    Never fatal to the install; never silently hides a failure to resolve or
+    configure the PECS MCP server (see ``integrations.pecs_mcp_config``).
+    """
+    try:
+        from integrations.pecs_mcp_config import registration_status
+    except ImportError:
+        try:
+            from .integrations.pecs_mcp_config import registration_status
+        except ImportError:
+            return {
+                "status": "FAILED",
+                "clients": {},
+                "reason": "integrations.pecs_mcp_config unavailable",
+            }
+    try:
+        return registration_status(workspace_root, sys.executable, service_root=service_root)
+    except Exception as exc:  # never hidden, never fatal
+        return {"status": "FAILED", "clients": {}, "reason": str(exc)}
+
+
+def install_workspace(
+    workspace_root: Path,
+    repo_root: Path,
+    preserve_existing: bool = True,
+    mcp_service_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    for managed_root in (".pecs", ".github", ".continue", ".vscode", ".kimi", ".commandcode"):
+        validate_workspace_write_target(workspace_root, workspace_root / managed_root)
     _ensure_global_runtime_registry(repo_root)
 
     if not _manifest_manager_available(repo_root):
         _install_chat_tools(workspace_root, repo_root)
         _install_bridge_runtime(workspace_root, repo_root)
-        _merge_tasks(workspace_root / ".vscode" / "tasks.json", repo_root)
+        _merge_tasks(workspace_root / ".vscode" / "tasks.json", repo_root, workspace_root)
         _merge_json_dict(
             workspace_root / ".vscode" / "settings.json",
             {
                 "pecs.contextPath": ".pecs/active_context.json",
             },
+            workspace_root,
         )
         _install_workspace_local_launchers(workspace_root, repo_root)
     else:
@@ -1931,6 +1990,47 @@ def install_workspace(workspace_root: Path, repo_root: Path, preserve_existing: 
     _write_workspace_install_root(workspace_root, repo_root)
     register_workspace(repo_root, workspace_root)
 
+    # Distribute/refresh PECS MCP registration for consumers present in the
+    # workspace. Non-fatal, but with an explicit status (never silently hidden).
+    mcp_registration = register_mcp_consumers(workspace_root, mcp_service_root)
+    mcp_status = mcp_registration.get("status")
+    if mcp_status == "FAILED":
+        logger.warning("PECS MCP registration FAILED: %s", mcp_registration)
+    elif mcp_status == "CONFLICT_PRESERVED":
+        logger.warning(
+            "PECS MCP registration preserved existing configuration: %s",
+            mcp_registration,
+        )
+    else:
+        logger.info("PECS MCP registration status: %s", mcp_status)
+
+    return {"mcp_registration": mcp_registration}
+
+
+def _run_canonical_bootstrap(
+    workspace_root: Path,
+    repo_root: Path,
+    mcp_service_root: Optional[Path] = None,
+    preserve_existing: bool = False,
+) -> int:
+    """Delegate installation to the lifecycle that refreshes the workspace daemon."""
+    command = [
+        sys.executable,
+        "-m",
+        "workspace_bridge_cli",
+        "bootstrap-workspace",
+        str(workspace_root),
+        "--repo-root",
+        str(repo_root),
+    ]
+    if preserve_existing:
+        command.append("--upgrade")
+    if mcp_service_root is not None:
+        command.extend(("--mcp-service-root", str(mcp_service_root)))
+    logger.info("Delegating workspace deployment to canonical bootstrap lifecycle")
+    result = subprocess.run(command, cwd=str(repo_root), check=False)
+    return int(result.returncode)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -1941,6 +2041,12 @@ def main() -> None:
         "--repo-root",
         default="",
         help="PECS repository root (defaults to this script's directory)",
+    )
+    parser.add_argument(
+        "--mcp-service-root",
+        default="",
+        help=("Optional ancestor workspace to pin as the MCP service root when "
+              "installing into a nested source workspace"),
     )
     parser.add_argument(
         "--upgrade",
@@ -2028,62 +2134,28 @@ def main() -> None:
         # Dependency guarantee before install
         install_missing_dependencies()
 
-        # Try to use manifest-based manager if available
-        try:
+        if args.verify_only:
             try:
                 from pecs_pro.workspace_assets_manager import WorkspaceAssetsManager
             except ImportError:
                 from .workspace_assets_manager import WorkspaceAssetsManager
+            result = WorkspaceAssetsManager(repo_root, workspace_root).verify_installation()
+            print(json.dumps(result, indent=2))
+            sys.exit(0 if result["valid"] else 1)
 
-            logger.info("Using manifest-based workspace assets manager")
-            manager = WorkspaceAssetsManager(repo_root, workspace_root)
-
-            if args.verify_only:
-                logger.info("Running verification only (no changes)")
-                result = manager.verify_installation()
-                print(json.dumps(result, indent=2))
-                sys.exit(0 if result["valid"] else 1)
-
-            # Install assets
-            existing_assets = _has_existing_workspace_assets(workspace_root)
-            preserve_existing = bool(getattr(args, 'preserve', False) or existing_assets)
-
-            install_result = manager.install_assets(upgrade=preserve_existing, verify=False)
-            logger.info(f"Asset installation status: {install_result['status']}")
-            logger.info(f"Installed {len(install_result['installed_assets'])} asset(s)")
-
-            if install_result.get("errors"):
-                logger.warning(f"Installation warnings: {install_result['errors']}")
-
-        except ImportError:
-            logger.warning(
-                "Manifest-based manager not available, using legacy installer"
-            )
-
-        # Always run legacy installer as fallback/supplementary
-        logger.info("Installing workspace integration (legacy flow)")
-        install_workspace(
+        mcp_service_root = (
+            Path(args.mcp_service_root).resolve() if args.mcp_service_root else None
+        )
+        return_code = _run_canonical_bootstrap(
             workspace_root,
             repo_root,
-            preserve_existing=_has_existing_workspace_assets(workspace_root),
+            mcp_service_root=mcp_service_root,
+            preserve_existing=bool(getattr(args, "preserve", False)),
         )
-        logger.info("Legacy installation completed")
-
-        from validation.canonical_workspace_validator import (
-            run_canonical_workspace_validation,
-        )
-
-        canonical_report = run_canonical_workspace_validation(workspace_root, repo_root)
-        if not bool(canonical_report.get("valid", False)):
-            logger.error("Canonical Alpha 1 verification failed after installation")
-            print(json.dumps(canonical_report, indent=2, sort_keys=True))
-            sys.exit(1)
-
+        if return_code != 0:
+            sys.exit(return_code)
         logger.info(
-            f"PECS workspace integration successfully installed at: {workspace_root}"
-        )
-        print(
-            f"Installation complete. Run 'pecs verify-workspace {workspace_root}' to verify."
+            "PECS workspace installation/upgrade and daemon verification completed."
         )
 
     except Exception as e:

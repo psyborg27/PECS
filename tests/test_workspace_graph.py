@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 from execution_graph.builders.workspace_graph_builder import (
@@ -109,6 +111,223 @@ class TestWorkspaceGraph(unittest.TestCase):
             graph1.metadata.graph_hash,
             graph2.metadata.graph_hash,
         )
+
+    def test_module_anchor_is_not_misclassified_when_file_stem_matches_method(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "workspace_core" / "interaction" / "hit_test.py"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "class HitTestService:\n"
+                "    def hit_test(self): pass\n"
+                "    def hit_test_all(self): pass\n"
+                "    def items_in_rect(self): pass\n",
+                encoding="utf-8",
+            )
+
+            module_id = "PECS_ID:workspace_core.interaction.hit_test"
+            class_id = f"{module_id}.HitTestService"
+            method_ids = [
+                f"{class_id}.hit_test",
+                f"{class_id}.hit_test_all",
+                f"{class_id}.items_in_rect",
+            ]
+            anchors = [module_id, class_id, *method_ids]
+            payload = {
+                module_id: {
+                    "file": "workspace_core/interaction/hit_test.py",
+                    "class": "HitTestService",
+                    "method": "hit_test",
+                    "runtime_zone": "general_runtime",
+                },
+                class_id: {
+                    "file": "workspace_core/interaction/hit_test.py",
+                    "class": "HitTestService",
+                    "method": "",
+                    "symbol_kind": "class",
+                    "runtime_zone": "general_runtime",
+                },
+                method_ids[0]: {
+                    "file": "workspace_core/interaction/hit_test.py",
+                    "class": "HitTestService",
+                    "method": "hit_test",
+                    "symbol_kind": "method",
+                    "runtime_zone": "general_runtime",
+                },
+                method_ids[1]: {
+                    "file": "workspace_core/interaction/hit_test.py",
+                    "class": "HitTestService",
+                    "method": "hit_test_all",
+                    "symbol_kind": "method",
+                    "runtime_zone": "general_runtime",
+                },
+                method_ids[2]: {
+                    "file": "workspace_core/interaction/hit_test.py",
+                    "class": "HitTestService",
+                    "method": "items_in_rect",
+                    "symbol_kind": "method",
+                    "runtime_zone": "general_runtime",
+                },
+            }
+            edges = [
+                {"from": module_id, "to": class_id, "type": "ownership"},
+                *[
+                    {"from": class_id, "to": method_id, "type": "ownership"}
+                    for method_id in method_ids
+                ],
+            ]
+            graph_index = GraphIndex()
+            graph_index.register_node("workspace_core.interaction.hit_test", {})
+            execution_index = ExecutionIndex()
+            execution_index.register_execution_path(
+                "workspace_core.interaction.hit_test", anchors
+            )
+            ownership_index = OwnershipIndex()
+            ownership_index.register_ownership_locality(
+                "workspace_core.interaction.hit_test", anchors
+            )
+            locality_index = LocalityIndex()
+            locality_index.register_object_locality(
+                "workspace_core.interaction.hit_test", anchors
+            )
+
+            graph = WorkspaceGraphBuilder(root).build(
+                reachable_files={source},
+                runtime_locality_payload=payload,
+                runtime_topology_edges=edges,
+                graph_index=graph_index,
+                execution_index=execution_index,
+                ownership_index=ownership_index,
+                locality_index=locality_index,
+            )
+            report = WorkspaceGraphValidator().validate(
+                graph,
+                graph_index=graph_index,
+                execution_index=execution_index,
+                ownership_index=ownership_index,
+                locality_index=locality_index,
+            )
+
+            self.assertEqual(graph.nodes[module_id].node_type, NodeType.MODULE)
+            self.assertTrue(report.valid, report.mismatches)
+
+    def test_builder_reuses_unchanged_source_and_handles_updates_and_deletions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sample.py"
+            source.write_text("def run():\n    return 1\n", encoding="utf-8")
+            builder = WorkspaceGraphBuilder(root)
+            payload = {"PECS_ID:sample.run": {"file": "sample.py", "method": "run"}}
+
+            initial = builder.build(set(), payload, [])
+            builder.build(set(), payload, [])
+            self.assertEqual(builder.last_build_stats["reused_nodes"], 1)
+
+            source.write_text("def run():\n    return 2\n", encoding="utf-8")
+            updated = builder.build(set(), payload, [])
+            self.assertEqual(builder.last_build_stats["rebuilt_nodes"], 1)
+            self.assertNotEqual(
+                initial.nodes["PECS_ID:sample.run"].metadata["graph_source_sha256"],
+                updated.nodes["PECS_ID:sample.run"].metadata["graph_source_sha256"],
+            )
+
+            moved = root / "renamed.py"
+            moved.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+            builder.build(
+                set(),
+                {"PECS_ID:renamed.run": {"file": "renamed.py", "method": "run"}},
+                [],
+            )
+            self.assertEqual(builder.last_build_stats["removed_nodes"], 1)
+            self.assertEqual(builder.last_build_stats["rebuilt_nodes"], 1)
+
+            builder.build(set(), {}, [])
+            self.assertEqual(builder.last_build_stats["removed_nodes"], 1)
+
+    def test_builder_hashes_each_source_file_once_per_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sample.py"
+            source.write_text(
+                "class Panel:\n    def first(self): pass\n"
+                "    def second(self): pass\n",
+                encoding="utf-8",
+            )
+            payload = {
+                "PECS_ID:sample.Panel.first": {
+                    "file": "sample.py", "class": "Panel", "method": "first",
+                },
+                "PECS_ID:sample.Panel.second": {
+                    "file": "sample.py", "class": "Panel", "method": "second",
+                },
+            }
+            builder = WorkspaceGraphBuilder(root)
+            original_source_hash = builder._source_hash
+
+            with patch.object(builder, "_source_hash", wraps=original_source_hash) as hash_spy:
+                graph = builder.build({source}, payload, [], entrypoints=[source])
+            self.assertEqual(hash_spy.call_count, 1)
+            first_hash = graph.nodes["PECS_ID:sample.Panel.first"].metadata[
+                "graph_source_sha256"
+            ]
+            self.assertEqual(
+                graph.nodes["PECS_ID:sample.Panel.second"].metadata[
+                    "graph_source_sha256"
+                ],
+                first_hash,
+            )
+
+            source.write_text(
+                "class Panel:\n    def first(self): return 1\n"
+                "    def second(self): return 2\n",
+                encoding="utf-8",
+            )
+            with patch.object(builder, "_source_hash", wraps=original_source_hash) as hash_spy:
+                updated = builder.build({source}, payload, [], entrypoints=[source])
+            self.assertEqual(hash_spy.call_count, 1)
+            self.assertNotEqual(
+                first_hash,
+                updated.nodes["PECS_ID:sample.Panel.first"].metadata[
+                    "graph_source_sha256"
+                ],
+            )
+
+    def test_builder_does_not_reuse_failed_symlink_hash_across_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            outside_source = Path(outside) / "outside.py"
+            outside_source.write_text("def run(): pass\n", encoding="utf-8")
+            link = root / "linked.py"
+            try:
+                link.symlink_to(outside_source)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation is unavailable: {type(exc).__name__}")
+
+            builder = WorkspaceGraphBuilder(root)
+            payload = {
+                "PECS_ID:linked.first": {"file": "linked.py", "method": "first"},
+                "PECS_ID:linked.second": {"file": "linked.py", "method": "second"},
+            }
+            original_source_hash = builder._source_hash
+            with patch.object(builder, "_source_hash", wraps=original_source_hash) as hash_spy:
+                escaped = builder.build(set(), payload, [])
+            self.assertEqual(hash_spy.call_count, 1)
+            self.assertNotIn(
+                "graph_source_sha256",
+                escaped.nodes["PECS_ID:linked.first"].metadata,
+            )
+
+            link.unlink()
+            internal_source = root / "internal.py"
+            internal_source.write_text("def run(): pass\n", encoding="utf-8")
+            link.symlink_to(internal_source)
+            with patch.object(builder, "_source_hash", wraps=original_source_hash) as hash_spy:
+                contained = builder.build(set(), payload, [])
+            self.assertEqual(hash_spy.call_count, 1)
+            self.assertIn(
+                "graph_source_sha256",
+                contained.nodes["PECS_ID:linked.first"].metadata,
+            )
 
     def test_validator_reports_valid_for_equivalent_indexes(self) -> None:
         workspace_root = Path("/tmp/pecs-wg-test")
@@ -259,6 +478,50 @@ class TestWorkspaceGraph(unittest.TestCase):
         )
 
         self.assertTrue(report.valid)
+
+    def test_validator_traverses_source_proven_ownership_for_symbol_locality(self) -> None:
+        root = Path("/tmp/pecs-wg-nested-ownership")
+        payload = {
+            "PECS_ID:module.file": {"file": "module/file.py"},
+            "PECS_ID:module.file.Window": {
+                "file": "module/file.py", "class": "Window", "method": "",
+                "symbol_kind": "class",
+            },
+            "PECS_ID:module.file.Window.edit": {
+                "file": "module/file.py", "class": "Window", "method": "edit",
+                "symbol_kind": "method",
+            },
+            "PECS_ID:module.file.Window.edit.nested": {
+                "file": "module/file.py", "class": "", "method": "nested",
+                "symbol_kind": "function",
+            },
+        }
+        edges = [
+            {"from": "PECS_ID:module.file", "to": "PECS_ID:module.file.Window",
+             "type": "ownership"},
+            {"from": "PECS_ID:module.file.Window", "to": "PECS_ID:module.file.Window.edit",
+             "type": "ownership"},
+            {"from": "PECS_ID:module.file.Window.edit",
+             "to": "PECS_ID:module.file.Window.edit.nested", "type": "ownership"},
+        ]
+        graph = WorkspaceGraphBuilder(root).build(
+            reachable_files=set(), runtime_locality_payload=payload,
+            runtime_topology_edges=edges,
+        )
+        locality = LocalityIndex()
+        locality.register_object_locality(
+            "module.file",
+            [
+                "PECS_ID:module.file",
+                "PECS_ID:module.file.Window",
+                "PECS_ID:module.file.Window.edit",
+                "PECS_ID:module.file.Window.edit.nested",
+            ],
+        )
+
+        report = WorkspaceGraphValidator().validate(graph, locality_index=locality)
+
+        self.assertTrue(report.valid, report.mismatches)
         self.assertEqual(len(report.mismatches), 0)
 
     def test_graph_from_dict_roundtrip_preserves_hash(self) -> None:

@@ -17,7 +17,7 @@ For workspace continuity management, use:
 - run_pecs_pro.py (PECS-PRO main interface)
 
 If you need PECS-LITE projection:
-- Use: PECS_LITE v2/pecs_lite v2/runtime/run_lite.py
+- Use: pecs consult <workspace> --query "<engineering question>" --response-view locality_card.v3
 - This invokes the stateless projection on demand.
 
 For workspace continuity daemon operations:

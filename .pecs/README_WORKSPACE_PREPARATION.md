@@ -14,7 +14,9 @@ This document describes:
 
 **PECS is continuity infrastructure only. Runtime workspace modules are authoritative.**
 
-PECS artifacts must be used to derive runtime target files and locality projection. They must never be treated as editable engineering sourcecode.
+PECS projections provide candidate runtime targets and locality evidence; verify
+their relevance against current source and callers before choosing an edit
+site. PECS artifacts are infrastructure, not editable engineering sourcecode.
 
 Coding agents should:
 1. Prefer live workspace runtime modules for edits
@@ -27,7 +29,7 @@ Coding agents should:
 
 ### Workspace Configuration Files
 
-- **.github/copilot-instructions.md** — Forces GitHub Copilot to check PECS artifacts first
+- **.github/copilot-instructions.md** — Guides Copilot to consult PECS with a focused task query before broad repository exploration
 - **.continue/config.yaml** — Configure Continue to respect PECS routing rules
 - **.continue/rules/pecs-first-routing.yaml** — Explicit PECS-first routing rule
 
@@ -35,13 +37,22 @@ Coding agents should:
 
 PECS-LITE does not scan the workspace or reconstruct runtime topology independently. It queries PECS-PRO continuity outputs and returns compact runtime target projections for the model.
 
-### Canonical Query Workflow
+### Projection Observation Diagnostics
 
-Before any broad repository inspection or architectural reasoning, run the canonical PECS-LITE query command:
+For engineering work, first resolve the actual task from the conversation and
+established context. If it is materially ambiguous, ask the user before
+consulting PECS. Construct a concise locality question from substantiated task
+facts; do not submit a generic keyword list, full transcript, or attachment
+placeholder.
+
+The following commands are opt-in PECS-LITE projection-observation diagnostics,
+not a replacement for the task-specific `pecs consult` workflow. Replace the
+query value with a concise question about the actual behavior and subsystem;
+do not run the placeholder literally.
 
 ```bash
 pecs observe-projection-snapshot "$(pwd)" \
-  --query "stabilization, ownership lookup, continuity locality" \
+  --query "<concise task-specific locality question>" \
   --query-source "copilot" \
   --model-name "unknown" \
   --profile-class frontier \
@@ -52,7 +63,7 @@ For repeated observation in longer sessions:
 
 ```bash
 pecs observe-projection-daemon "$(pwd)" \
-  --query "stabilization, ownership lookup, continuity locality" \
+  --query "<concise task-specific locality question>" \
   --query-source "copilot" \
   --model-name "unknown" \
   --profile-class frontier \
@@ -61,7 +72,8 @@ pecs observe-projection-daemon "$(pwd)" \
   --interval-seconds 2.0
 ```
 
-Use the returned projection first; only then inspect runtime workspace files for bounded edits.
+Use returned targets as candidates, then verify relevance in current source and
+callers before choosing an edit site.
 
 After task completion, refresh PECS artifacts with canonical lifecycle commands:
 
@@ -74,9 +86,9 @@ pecs restart-daemon "$(pwd)"
 
 ### Required PECS Workflow
 
-1. Query PECS first with the canonical observe-projection commands.
-2. Perform engineering reasoning on runtime source files.
-3. Refresh PECS artifacts through canonical lifecycle commands after task completion.
+1. Resolve the actual task, then query PECS with a concise task-specific locality question.
+2. Perform the engineering task with locality and continuity awareness.
+3. Refresh or rebuild PECS artifacts after completion using canonical lifecycle commands.
 4. Never hand-edit `.pecs` artifacts or continuity outputs.
 
 ### PECS Process Flow
@@ -295,4 +307,4 @@ pecs refresh-workspace $(pwd)
 1. Run `pecs verify-workspace $(pwd)` to confirm installation
 2. Run `pecs status` to check daemon status
 3. Start daemon: `pecs daemon start $(pwd)`
-4. Open Continue/Copilot and verify they respect PECS artifacts
+4. Open Continue/Copilot and verify they follow the PECS consultation guidance without treating candidates as edit decisions

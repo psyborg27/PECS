@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="${1:-}"
+MCP_SERVICE_ROOT="${2:-}"
 OLD_IFS="$IFS"
 ORIG_STTY=""
 DEBUG_INSTALL="${DEBUG_INSTALL:-0}"
@@ -113,7 +114,7 @@ function prompt_workspace_root() {
       previous_input="$WORKSPACE_ROOT"
     fi
 
-    echo "Valid examples: '/Users/raj/Downloads/auto OCR app'  \"/Users/raj/Downloads/auto OCR app\"  ~/Downloads/auto OCR app" >&2
+    echo "Valid examples: '/path/to/My Project'  \"/path/to/My Project\"  ~/Developer/My Project" >&2
     if [[ -n "$previous_input" ]]; then
       echo "Previous entry: $previous_input" >&2
     fi
@@ -255,7 +256,11 @@ fi
 
 echo "Bootstrapping workspace: $WORKSPACE_ROOT"
 cd "$SCRIPT_DIR"
-"$PYTHON_EXEC" -m workspace_bridge_cli bootstrap-workspace "$WORKSPACE_ROOT" --repo-root "$SCRIPT_DIR" --upgrade
+BOOTSTRAP_ARGS=(bootstrap-workspace "$WORKSPACE_ROOT" --repo-root "$SCRIPT_DIR" --upgrade)
+if [[ -n "$MCP_SERVICE_ROOT" ]]; then
+  BOOTSTRAP_ARGS+=(--mcp-service-root "$MCP_SERVICE_ROOT")
+fi
+"$PYTHON_EXEC" -m workspace_bridge_cli "${BOOTSTRAP_ARGS[@]}"
 
 echo "Workspace bootstrap completed successfully."
 if [[ $UNSTABLE_ROOT -eq 1 ]]; then

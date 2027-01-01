@@ -1,265 +1,142 @@
-# PECS Alpha 1
+# PECS — Project Execution Continuity System
 
-PECS is experimental Alpha 1 software for runtime-aware workspace continuity. It builds deterministic runtime topology and artifact outputs to support AI-assisted workflows.
+PECS gives coding assistants local, source-cited context about a project. It maintains a workspace graph and a continuity record, then projects a bounded set of current code locations, observed callsites, and relevant project history for an engineering question. The distribution is currently versioned `1.0.0-alpha1`.
 
-## Project Purpose
+## How it works
 
-PECS is intended to help AI tools and developers understand which workspace files are runtime-adjacent, which modules own execution behavior, and how continuity evidence should be correlated.
+```mermaid
+flowchart TD
+    Request["Plain-language engineering request"] --> Consumer["Consumer resolves intent and writes a focused question"]
+    Consumer --> MCP["Local stdio MCP consultation"]
+    CLI["PECS CLI consultation"] --> Projection
+    MCP --> Projection["PECS-LITE projection and evidence validation"]
+    Source["Current source in the selected workspace or child"] --> Producer["PECS-PRO daemon and workspace artifacts"]
+    Producer --> Projection
+    Source --> Fallback["Scoped source fallback when the child index is unusable"]
+    Fallback --> Projection
+    History["Imported conversation evidence at the service root"] --> Projection
+    Projection --> Card["Locality card with source citations, static routes, history and uncertainty"]
+    Card --> Verify["Consumer verifies relevant code and cites supported decisions"]
+```
 
-## Problem Statement
+**PECS-PRO** owns the daemon and persisted topology, registry, and continuity artifacts. **PECS-LITE** is the query and projection layer. In a parent-service setup, the consumer passes the open child as `source_workspace_root`. Current code and static routes use the child scope. Conversation citations come from the pinned parent service. A static route describes source wiring. Runtime observations and verified outcomes require their own evidence. See the [query and projection contract](docs/PECS_CANONICAL_QUERY_AND_PROJECTION_CONTRACT.md) and [MCP integration guide](docs/integrations/PECS_MCP.md).
 
-Workspace tooling typically lacks persistent runtime continuity. AI assistants can lose track of execution locality, ownership chains, and runtime dependencies. PECS is designed to make those relationships explicit in a deterministic way.
+## Install on macOS or Linux
 
-## Why PECS Exists
-
-PECS exists to separate runtime continuity authority from projection delivery. It provides a stable artifact layer for AI consumer adapters without embedding semantic search or AI reasoning in the core infrastructure.
-
-## Expected Outcomes
-
-- deterministic continuity artifacts
-- a canonical workspace graph and registry
-- structural evidence correlation for queries
-- bounded projections for AI consumers
-- a workspace bootstrap, refresh, and validation workflow
-
-## Alpha-1 Scope
-
-PECS Alpha 1 currently supports:
-
-- Python runtime discovery
-- daemon-based workspace refresh
-- `.pecs/` artifact generation
-- workspace graph and registry construction
-- evidence correlation and navigation projection
-- CLI commands for bootstrap, refresh, validate, query, and upgrade
-- adapters for Copilot, Continue, Kimi, and Command Code
-
-This Alpha release is experimental and implementation-focused.
-
-## Architecture Overview
-
-PECS has two layers:
-
-- **PECS-PRO** — continuity authority and artifact writer
-- **PECS-LITE** — stateless projection adapter
-
-See `docs/ARCHITECTURE.md` for the full architecture reference.
-
-## Repository Structure
-
-- `workspace_bridge_cli.py` — main PECS CLI
-- `runtime/` — daemon and runtime topology discovery
-- `execution_graph/` — workspace graph builders and indexes
-- `workspace_registry/` — feature/infrastructure classification
-- `evidence_correlation/` — evidence scoring engine
-- `navigation_builder/` — navigation graph projection
-- `pecs_query/` — query pipeline
-- `integrations/` — consumer adapters and projection wrapper
-- `workspace_assets/` — managed workspace assets
-- `docs/` — documentation
-
-## Installation Overview
+Install Git and Python 3.9 or newer with pip and venv. Some Linux distributions package venv separately as `python3-venv`. Use a persistent, user-owned checkout for PECS and an existing directory for the target project. The Python package installs its runtime dependencies through pip.
 
 ```bash
-git clone <repo-url> ~/Developer/PECS
-cd ~/Developer/PECS
+mkdir -p "$HOME/Developer"
+git clone https://github.com/psyborg27/PECS.git "$HOME/Developer/PECS"
+cd "$HOME/Developer/PECS"
 python3 -m venv .venv
-source .venv/bin/activate
+. .venv/bin/activate
 python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
-python -m pip install -e .
-pecs doctor
-```
-
-## Upgrade Overview
-
-Upgrade a workspace with:
-
-```bash
-pecs upgrade-workspace "/path/to/workspace" --repo-root "$(pwd)"
-```
-
-## Supported Platforms
-
-- macOS
-- Linux
-- Windows 10 / 11
-
-## Supported AI Coding Assistants
-
-- GitHub Copilot
-- Continue
-- Kimi
-- Command Code
-
-## Basic Workflow
-
-1. install PECS
-2. bootstrap a workspace
-3. run the daemon and refresh continuity
-4. query `pecs query-pipeline` or a supported adapter
-5. edit live workspace source
-6. refresh and validate again
-
-## Documentation Index
-
-- [Documentation landing page](docs/index.md)
-- [Installation](docs/INSTALLATION.md)
-- [Upgrade](docs/UPGRADE.md)
-- [Workflow](docs/WORKFLOW.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Outputs](docs/OUTPUTS.md)
-- [Configuration](docs/CONFIGURATION.md)
-- [FAQ](docs/FAQ.md)
-- [Legal](docs/LEGAL.md)
-- [CLI Reference](docs/MAN_PAGES.md)
-
-## Development Roadmap
-
-Current Alpha 1 development is focused on deterministic continuity and projection behavior.
-
-## Future Work
-
-Future work may include:
-
-- stronger adapter integrations
-- additional language support
-- a daemon IPC query path
-
-## Current Limitations
-
-- experimental Alpha 1 only
-- Python-only runtime discovery
-- no semantic embeddings in the core
-- `.pecs/` artifacts are generated infrastructure only
-
-## Known Issues
-
-- dynamic imports may be missed
-- line-range resolution is Python-specific
-- query projections are intentionally bounded
-- upgrade compatibility is not guaranteed across alpha revisions
-
-## Contribution Notes
-
-Contributions should preserve determinism, avoid feature speculation, and document current implementation behavior.
-
-## Copyright
-
-Copyright © 2026
-
-Ashok Rajagopalan, Advocate
-
-All Rights Reserved.
-
-## Contact
-
-pecs_project@gmail.com
-
-## Legal Reference
-
-See `docs/LEGAL.md`.
-
-## Typical Update Flow
-
-```
-1. Workspace file changes are detected by the daemon (file watcher)
-2. Daemon triggers topology rebuild → runtime locality payload
-3. Continuity refresh exports engineering continuity from chat history
-4. artifacts are written to .pecs/ (locality_index, topology_compact, active_context, etc.)
-5. Bridge export writes continuity state (active_topology, locality_state, etc.)
-6. Validation confirms determinism and schema stability
-```
-
----
-
-## Current Alpha-1 Capabilities
-
-- **Workspace Graph** — Unified canonical graph with 18 node types, 17 edge types, deterministic hashing, and stable serialization.
-- **Workspace Registry** — Deterministic feature/infrastructure classification with weighted evidence and tanh-normalized confidence.
-- **Evidence Correlation** — 14 weighted structural evidence sources, tier-based evidence fusion (static/runtime/continuity/validation), deterministic clustering.
-- **Navigation Builder** — Seed collection, bounded boundary expansion, AST line-range resolution with caching, parent/child wiring.
-- **Query Pipeline** — Full CLI flow with artifact loading, lifecycle logging, and schema `pecs.query_pipeline.v1` JSON output.
-- **Consumer Adapters** — Four adapters covering Copilot, Continue, Kimi, and Command Code with projection profile support (SMALL/MEDIUM/LARGE).
-- **Daemon** — File-watching daemon with topology rebuild, artifact generation, JSONL logging, and health reporting.
-- **Installer** — Full workspace bootstrap with manifest-driven asset deployment, preserve-first upgrade, and cross-platform launcher scripts.
-- **Bridge** — Workspace-local refresh, export, and validation scripts with deterministic write discipline.
-- **Continuity Export** — Engineering continuity state from chat history with chain tracking, divergence detection, and hotspot collection.
-
-## Planned Alpha-2 Work
-
-- **Consumer integration hardening** — Full validation of Copilot, Continue, Kimi, and Command Code integrations.
-- **Auto-TOC validation** — End-to-end TOC extraction and upgrade impact verification.
-- **Projection quality benchmarking** — Quantitative measurement of projection precision and recall.
-- **Extension-point inference** — Detect and rank extension points (hooks, plugins, signals).
-- **Impact graph construction** — Build a graph of change impact propagation paths.
-- **Legacy parallel structures** — Remove RuntimeGraph/ExecutionGraph/OwnershipGraph after all consumers are migrated.
-- **IPC query endpoint** — Direct daemon query path without CLI-side rebuilding.
-- **Multi-language line ranges** — Extend AST line-range resolution beyond Python.
-
----
-
-## Build Instructions
-
-```bash
-# Clone and set up
-git clone <repo-url> ~/Developer/PECS
-cd ~/Developer/PECS
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
 python -m pip install -e .
 
-# Verify installation
-pecs doctor
+workspace="/absolute/path/to/your/project"
+pecs bootstrap-workspace "$workspace" --repo-root "$PWD"
+pecs verify-workspace "$workspace"
+pecs status "$workspace"
+pecs doctor "$workspace"
 ```
 
-## Installation
+For interactive bootstrap, use `bash ./install_pecs_workspace.sh "$workspace"` while the virtual environment is active. The wrapper prompts for the workspace path and asks you to confirm that `.pecs` is visible.
 
-Install PECS once into a stable location, then bootstrap each target workspace:
+## Install on Windows
+
+Install Git and Python 3.9 or newer with pip and the Python launcher. Use PowerShell. These commands call the virtual environment directly.
+
+```powershell
+$repo = Join-Path $HOME 'Developer\PECS'
+New-Item -ItemType Directory -Force (Split-Path -Parent $repo) | Out-Null
+git clone https://github.com/psyborg27/PECS.git $repo
+Set-Location $repo
+py -3 -m venv .venv
+$python = Join-Path $repo '.venv\Scripts\python.exe'
+$pecs = Join-Path $repo '.venv\Scripts\pecs.exe'
+& $python -m pip install --upgrade pip setuptools wheel
+& $python -m pip install -e .
+
+$workspace = 'C:\path\to\your\project'
+& $pecs bootstrap-workspace $workspace --repo-root $repo
+& $pecs verify-workspace $workspace
+& $pecs status $workspace
+& $pecs doctor $workspace
+```
+
+For interactive bootstrap, activate the virtual environment and run
+`.install_pecs_workspace.ps1 -WorkspaceRoot $workspace`, or keep the direct
+CLI commands above if your execution policy restricts local scripts.
+
+## Upgrade an existing PECS workspace
+
+Update the PECS checkout to the intended release revision. From that checkout,
+refresh the editable package with `python -m pip install -e .` using its
+virtual-environment Python. Then run the canonical upgrade for each managed
+workspace. It refreshes managed assets and continuity, keeps existing chat
+history and user configuration, and checks the restarted daemon.
 
 ```bash
-# Bootstrap a workspace
-./install_pecs_workspace.sh "/path/to/workspace"
-
-# Or via CLI
-pecs bootstrap-workspace "/path/to/workspace" --repo-root "$(pwd)"
-
-# Verify workspace
-pecs verify-workspace "/path/to/workspace"
-pecs status "/path/to/workspace"
+pecs upgrade-workspace "$workspace" --repo-root "$PWD"
+pecs verify-workspace "$workspace"
+pecs status "$workspace"
 ```
 
-After installing in a workspace, the daemon generates `.pecs/` continuity artifacts automatically.
-
----
-
-## Development Workflow
-
-```bash
-# Common workspace commands
-pecs status "/path/to/workspace"        # Daemon health and readiness
-pecs refresh "/path/to/workspace"       # Regenerate continuity artifacts
-pecs validate "/path/to/workspace"      # Validate determinism and schema
-pecs query-pipeline "/path/to/workspace" --terms "my query"
-
-# After PECS install root relocation
-pecs rebind-workspace "/path/to/workspace" --upgrade
-
-# Full diagnostics
-pecs doctor "/path/to/workspace"
+```powershell
+& $pecs upgrade-workspace $workspace --repo-root $repo
+& $pecs verify-workspace $workspace
+& $pecs status $workspace
 ```
 
----
+Use the `rollback_location` printed in the upgrade report to locate the
+managed-file backups. See [installation and recovery](installation.md) for
+asset refresh and install-root relocation.
 
-## Current Status
+## Use a parent service with a nested source checkout
 
-- **Architecture**: Complete — Workspace Graph, Registry, Evidence Correlation, Navigation Builder, Query Pipeline all implemented and validated for determinism.
-- **Daemon**: Healthy with file-watching, topology rebuild, artifact generation, and JSONL logging.
-- **Consumer integrations**: Alpha — four adapters implemented, integration validation pending.
-- **Documentation**: Complete — architecture baseline, projection spec, component docs, design principles, glossary.
-- **Installer**: Full workspace bootstrap with manifest-driven asset deployment, preserve-first upgrades.
-- **Known gaps**: Consumer integration validation, Auto-TOC validation, projection quality benchmarking, IPC query endpoint, multi-language line ranges, legacy parallel structure removal.
+Bootstrap the parent project first. For a client-only child, register the
+parent's MCP service in the child client's project settings. For Codex, this is
+the child's `.codex/config.toml`.
 
-For the full changelog, see [CHANGELOG.md](CHANGELOG.md). For the detailed architecture specification, see [docs/architecture.md](docs/architecture.md) and [PECS_ARCHITECTURE_BASELINE.md](PECS_ARCHITECTURE_BASELINE.md).
+```toml
+[mcp_servers.pecs]
+command = "/absolute/path/to/PECS/.venv/bin/python"
+args = ["-B", "-m", "integrations.pecs_mcp_server", "/absolute/path/to/parent"]
+tool_timeout_sec = 480
+```
+
+On Windows, use the absolute path to `.venv\Scripts\python.exe`. Forward
+slashes also work in TOML paths on Windows. Open a new consumer session in
+the child so the client reads the project settings. For the Auto-TOC example,
+the parent is Auto-TOC and the child source is `Beta 2`. Ask a normal engineering
+question. The consumer should call `pecs_consult` with separate fields for the
+question, source scope, and response view. For a read-only consultation:
+
+```json
+{
+  "query": "Where does the page-mapping dialog write user-entered offsets, and which current callers open it?",
+  "source_workspace_root": "/absolute/path/to/parent/Beta 2",
+  "profile": "medium",
+  "response_view": "locality_card.v3",
+  "strict_no_write": true
+}
+```
+
+If the child also needs its own managed PECS assets and daemon, the installer
+accepts `--mcp-service-root <absolute-parent-path>` on both bootstrap and upgrade.
+This pins the registered MCP service to the parent. The explicit child source
+argument still belongs in each consultation.
+
+For a quick check from a workspace with its own service, use
+`pecs consult <workspace> --query "<focused engineering question>" --profile medium --response-view locality_card.v3 --no-write`.
+The nested architecture and client setup are covered in the
+[MCP integration guide](docs/integrations/PECS_MCP.md).
+
+## Further reading
+
+- [Architecture](docs/architecture.md)
+- [Workspace lifecycle](docs/lifecycle.md)
+- [Query pipeline](docs/query-pipeline.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Changelog](CHANGELOG.md)

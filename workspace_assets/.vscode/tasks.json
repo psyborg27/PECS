@@ -118,36 +118,72 @@
     },
     {
       "label": "PECS: Observation Snapshot (Opt-In)",
-      "type": "shell",
-      "command": "bash -lc 'cd \"${workspaceFolder}\" && bash .pecs/run_pecs.sh observe-projection-snapshot \"${workspaceFolder}\" --query \"${input:pecsObservationQuery}\" --query-source \"${input:pecsChatSource}\"'",
+      "type": "process",
+      "command": "bash",
       "windows": {
-        "command": ".\\.pecs\\run_pecs.cmd",
+        "command": "cmd.exe",
         "args": [
+          "/d",
+          "/c",
+          ".\\.pecs\\run_pecs.cmd",
           "observe-projection-snapshot",
           "${workspaceFolder}",
           "--query",
           "${input:pecsObservationQuery}",
           "--query-source",
-          "${input:pecsChatSource}"
+          "${input:pecsChatSource}",
+          "--model-name",
+          "${input:pecsObservationModelName}",
+          "--profile-class",
+          "${input:pecsObservationProfileClass}",
+          "--local-vs-frontier",
+          "${input:pecsObservationLocalVsFrontier}"
         ],
         "options": {
           "cwd": "${workspaceFolder}"
         }
+      },
+      "args": [
+        ".pecs/run_pecs.sh",
+        "observe-projection-snapshot",
+        "${workspaceFolder}",
+        "--query",
+        "${input:pecsObservationQuery}",
+        "--query-source",
+        "${input:pecsChatSource}",
+        "--model-name",
+        "${input:pecsObservationModelName}",
+        "--profile-class",
+        "${input:pecsObservationProfileClass}",
+        "--local-vs-frontier",
+        "${input:pecsObservationLocalVsFrontier}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
       }
     },
     {
       "label": "PECS: Observation Daemon (Opt-In)",
-      "type": "shell",
-      "command": "bash -lc 'cd \"${workspaceFolder}\" && bash .pecs/run_pecs.sh observe-projection-daemon \"${workspaceFolder}\" --query \"${input:pecsObservationQuery}\" --query-source \"${input:pecsChatSource}\" --iterations \"${input:pecsObservationIterations}\" --interval-seconds \"${input:pecsObservationIntervalSeconds}\"'",
+      "type": "process",
+      "command": "bash",
       "windows": {
-        "command": ".\\.pecs\\run_pecs.cmd",
+        "command": "cmd.exe",
         "args": [
+          "/d",
+          "/c",
+          ".\\.pecs\\run_pecs.cmd",
           "observe-projection-daemon",
           "${workspaceFolder}",
           "--query",
           "${input:pecsObservationQuery}",
           "--query-source",
           "${input:pecsChatSource}",
+          "--model-name",
+          "${input:pecsObservationModelName}",
+          "--profile-class",
+          "${input:pecsObservationProfileClass}",
+          "--local-vs-frontier",
+          "${input:pecsObservationLocalVsFrontier}",
           "--iterations",
           "${input:pecsObservationIterations}",
           "--interval-seconds",
@@ -157,7 +193,29 @@
           "cwd": "${workspaceFolder}"
         }
       },
-      "isBackground": true
+      "isBackground": true,
+      "args": [
+        ".pecs/run_pecs.sh",
+        "observe-projection-daemon",
+        "${workspaceFolder}",
+        "--query",
+        "${input:pecsObservationQuery}",
+        "--query-source",
+        "${input:pecsChatSource}",
+        "--model-name",
+        "${input:pecsObservationModelName}",
+        "--profile-class",
+        "${input:pecsObservationProfileClass}",
+        "--local-vs-frontier",
+        "${input:pecsObservationLocalVsFrontier}",
+        "--iterations",
+        "${input:pecsObservationIterations}",
+        "--interval-seconds",
+        "${input:pecsObservationIntervalSeconds}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      }
     },
     {
       "label": "PECS: Show Emitted Envelope Log (Opt-In)",
@@ -222,6 +280,34 @@
       "type": "promptString",
       "description": "Seconds between observation snapshots",
       "default": "2.0"
+    },
+    {
+      "id": "pecsObservationModelName",
+      "type": "promptString",
+      "description": "Model name for observation, or unknown",
+      "default": "unknown"
+    },
+    {
+      "id": "pecsObservationProfileClass",
+      "type": "pickString",
+      "description": "Model profile class",
+      "default": "unknown",
+      "options": [
+        "unknown",
+        "local",
+        "frontier"
+      ]
+    },
+    {
+      "id": "pecsObservationLocalVsFrontier",
+      "type": "pickString",
+      "description": "Model runtime class",
+      "default": "unknown",
+      "options": [
+        "unknown",
+        "local",
+        "frontier"
+      ]
     }
   ]
 }

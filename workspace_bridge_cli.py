@@ -1605,7 +1605,7 @@ def _cmd_upgrade_workspace(args: argparse.Namespace) -> None:
                 "workspace_root": str(workspace_root),
             },
         )
-        logger.error(f"Workspace upgrade failed: {e}")
+        logger.error(f"Workspace upgrade failed: {e}", exc_info=True)
         sys.exit(1)
 
 

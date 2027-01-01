@@ -1706,9 +1706,9 @@ function Normalize-Pid {
 
   if (Test-Path $PidFile) {
   try {
-    $pid = Normalize-Pid (Get-Content $PidFile | Select-Object -First 1)
-    if ($pid -match '^[0-9]+$' -and (Get-Process -Id $pid -ErrorAction SilentlyContinue)) {
-      Write-Host "PECS daemon is already running for workspace: $WorkspaceRoot (pid=$pid)"
+    $daemonPid = Normalize-Pid (Get-Content $PidFile | Select-Object -First 1)
+    if ($daemonPid -match '^[0-9]+$' -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) {
+      Write-Host "PECS daemon is already running for workspace: $WorkspaceRoot (pid=$daemonPid)"
       exit 0
     }
   } catch {
@@ -1737,22 +1737,24 @@ if (-not $DaemonCmd) {
   exit 1
 }
 
+$QuotedWorkspace = '"' + $WorkspaceRoot + '"'
 if ($DaemonCmd -eq $InstallPython) {
-  $ArgumentList = @('-m', 'run_pecs_daemon', $WorkspaceRoot)
+  $ArgumentList = @('-m', 'run_pecs_daemon', $QuotedWorkspace)
 } else {
-  $ArgumentList = @($WorkspaceRoot)
+  $ArgumentList = @($QuotedWorkspace)
 }
 
-$process = Start-Process -FilePath $DaemonCmd -ArgumentList $ArgumentList -RedirectStandardOutput $LogFile -RedirectStandardError $LogFile -NoNewWindow -WindowStyle Hidden -PassThru
+$ErrorLog = Join-Path $PecsRoot "daemon-stderr.log"
+$process = Start-Process -FilePath $DaemonCmd -ArgumentList $ArgumentList -RedirectStandardOutput $LogFile -RedirectStandardError $ErrorLog -WindowStyle Hidden -PassThru -ErrorAction Stop
 
 $endTime = (Get-Date).AddSeconds($StartupTimeout)
 while ((Get-Date) -lt $endTime) {
   Start-Sleep -Seconds $StartupInterval
   if (Test-Path $PidFile) {
     try {
-      $pid = Normalize-Pid (Get-Content $PidFile | Select-Object -First 1)
-      if ($pid -match '^[0-9]+$' -and (Get-Process -Id $pid -ErrorAction SilentlyContinue)) {
-        Write-Host "Daemon started successfully (PID $pid)"
+      $daemonPid = Normalize-Pid (Get-Content $PidFile | Select-Object -First 1)
+      if ($daemonPid -match '^[0-9]+$' -and (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) {
+        Write-Host "Daemon started successfully (PID $daemonPid)"
         exit 0
       }
     } catch {

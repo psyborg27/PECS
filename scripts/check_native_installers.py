@@ -101,6 +101,7 @@ def main():
             encoding="utf-8",
         )
         try:
+            print(f"{sys.platform}: starting fresh workspace bootstrap", flush=True)
             if os.name == "nt":
                 run(
                     "pwsh", "-NoProfile", "-File", REPO / "install_pecs_workspace.ps1",
@@ -131,6 +132,7 @@ def main():
             with (parent / "AGENTS.md").open("a", encoding="utf-8") as notes:
                 notes.write("\n<!-- native-ci-custom-instructions -->\n")
 
+            print(f"{sys.platform}: starting existing workspace upgrade", flush=True)
             reports = pecs("upgrade-workspace", parent, "--repo-root", REPO)
             decoder = json.JSONDecoder()
             while reports.strip():
@@ -145,6 +147,12 @@ def main():
             assert verify["valid"] and verify["summary"]["complete"] >= 39, verify
             assert_mcp_service(parent, child, history_expected=True)
             print(f"{sys.platform}: fresh install, upgrade, imported parent history and nested MCP verified")
+        except Exception:
+            for relative in (".pecs/daemon.log", ".pecs/daemon-stderr.log", ".pecs/daemon_health.json"):
+                diagnostic = parent / relative
+                if diagnostic.is_file():
+                    print(f"{relative}: {diagnostic.read_text(encoding='utf-8', errors='replace')[-4000:]}", flush=True)
+            raise
         finally:
             pecs("daemon", "stop", parent, check=False)
 

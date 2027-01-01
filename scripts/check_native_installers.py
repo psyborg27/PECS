@@ -69,7 +69,7 @@ def assert_mcp_service(parent, child, history_expected=False):
     for request_id in (2, 3, 4):
         assert replies[request_id].get("result", {}).get("isError") is False, replies[request_id]
     health = json.loads(replies[2]["result"]["content"][0]["text"])
-    assert Path(health["workspace_root"]).resolve() == parent, health
+    assert Path(health["workspace"]).resolve() == parent, health
     assert health["daemon_running"] and health["daemon_identity_verified"], health
     assert health["retrieval_ready"] and health["workspace_graph_valid"], health
     card = replies[3]["result"]["content"][0]["text"]
@@ -123,7 +123,7 @@ def main():
                     }],
                 }],
             }), encoding="utf-8")
-            run(sys.executable, parent / ".pecs/tools/append_ai_chat_history.py",
+            run(sys.executable, parent / ".pecs/tools/append_ai_chat_history.py", parent,
                 "--import-json", bundle, cwd=parent)
             history_path = parent / ".pecs/ai_chat_history.json"
             preserved = json.loads(history_path.read_text(encoding="utf-8"))

@@ -947,6 +947,10 @@ def _run_producer_topology_refresh(workspace_root: Path) -> Dict[str, Any]:
 
 
 def _is_process_running(pid: int) -> bool:
+    if os.name == "nt":
+        from pecs_pro.daemon_authority import process_start_identity
+
+        return process_start_identity(pid) is not None
     try:
         subprocess.run(["kill", "-0", str(pid)], check=True, capture_output=True)
         return True
@@ -1813,7 +1817,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
             pid = _read_pid_file(daemon_pid_file)
             if pid is None:
                 raise ValueError("invalid PID file")
-            subprocess.run(["kill", "-0", str(pid)], check=True, capture_output=True)
+            if not _is_process_running(pid):
+                raise ValueError("stale daemon PID")
             logger.info(f"Daemon: RUNNING (PID {pid})")
             if health_state:
                 logger.info("Daemon health: %s", health_state.get("status", "unknown"))
@@ -2385,9 +2390,8 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
                 pid = _read_pid_file(daemon_pid_file)
                 if pid is None:
                     raise ValueError("invalid PID file")
-                subprocess.run(
-                    ["kill", "-0", str(pid)], check=True, capture_output=True
-                )
+                if not _is_process_running(pid):
+                    raise ValueError("stale daemon PID")
                 logger.info(f"  ✓ Running (PID {pid})")
                 if health_state:
                     logger.info(f"  ✓ Health status: {health_state.get('status', 'unknown')}")
